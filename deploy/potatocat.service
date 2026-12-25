@@ -1,0 +1,15 @@
+[Unit]
+Description=Potatocat Lightweight Multi-Protocol AI Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/potatocat serve --config /etc/potatocat/config.toml
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65535
+Environment=RUST_LOG=potatocat=info
+
+[Install]
+WantedBy=multi-user.target
