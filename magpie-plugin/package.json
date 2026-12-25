@@ -1,0 +1,7 @@
+{
+  "name": "magpie-provider-potatocat",
+  "version": "0.1.0",
+  "description": "Magpie provider plugin for Potatocat gateway (WebSocket + zstd + previous_response_id incremental diff)",
+  "type": "module",
+  "main": "index.js"
+}
