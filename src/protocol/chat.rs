@@ -50,14 +50,14 @@ pub fn parse_request_value(
     let mut system = Vec::new();
     let mut messages = Vec::new();
 
+    let mut replied = false;
     for item in raw_msgs {
         let role_str = item.get("role").and_then(Value::as_str).unwrap_or("user");
+        replied |= matches!(role_str, "assistant" | "tool");
         match role_str {
             "system" | "developer" => {
-                let text = extract_text(item.get("content"));
-                if !text.trim().is_empty() {
-                    system.push(text);
-                }
+                let blocks = super::openai_content(item.get("content"));
+                super::push_instruction(&mut system, &mut messages, role_str, blocks, replied);
             }
             "tool" => {
                 let call_id = item
@@ -153,19 +153,6 @@ pub fn parse_request_value(
         session_key,
         caller_scope,
     })
-}
-
-fn extract_text(val: Option<&Value>) -> String {
-    match val {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(text)) => text.clone(),
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|item| item.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Some(other) => other.to_string(),
-    }
 }
 
 pub fn render_stream(model: String, mut events: EventStream) -> Response {

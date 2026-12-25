@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "cargo build --locked && node --test"
+  },
+  "devDependencies": {
+    "@emulators/ai": "0.15.0",
+    "@emulators/core": "0.15.0"
+  }
+}

@@ -28,7 +28,7 @@ use crate::backend::claude_code::usage::UsageTracker;
 use crate::backend::{Backend, EventStream, ModelInfo, UsageSnapshot};
 use crate::config::ClaudeCodeConfig;
 use crate::error::GatewayError;
-use crate::ir::{CanonicalEvent, CanonicalRequest, ContentBlock};
+use crate::ir::{CanonicalEvent, CanonicalRequest, ContentBlock, Role};
 
 fn save_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -164,6 +164,8 @@ impl ClaudeCodeBackend {
         let incoming: Vec<_> = req
             .messages
             .iter()
+            .rev()
+            .take_while(|m| m.role != Role::Assistant)
             .flat_map(|msg| &msg.content)
             .filter_map(|block| match block {
                 ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
@@ -171,37 +173,48 @@ impl ClaudeCodeBackend {
             })
             .collect();
 
-        // Tool responses can come without an affinity header, or on a new Responses ID.
+        // A parked turn is owned by its pending calls. A side request with the
+        // same affinity must not consume it, even if it includes older results.
         let candidate = {
             let mut idle = self.idle.lock().await;
-            let parked = if incoming.is_empty() {
-                None
+            if incoming.is_empty() {
+                idle.remove(&key)
             } else {
-                idle.iter()
+                let owner = idle
+                    .iter()
                     .find(|(owner, sess)| {
                         owner.caller_scope == key.caller_scope
                             && owner.model == key.model
                             && incoming.iter().any(|id| sess.has_pending_tool(id))
                     })
-                    .map(|(owner, _)| owner.clone())
-            };
-            if let Some(owner) = parked {
-                idle.remove_entry(&owner)
-            } else if req.session_key.is_some() {
-                idle.remove_entry(&key)
-            } else {
-                None
+                    .map(|(owner, _)| owner.clone());
+                owner.and_then(|owner| idle.remove(&owner))
             }
         };
-        if let Some((owner, session)) = candidate {
-            let resuming = incoming.iter().any(|id| session.has_pending_tool(id));
-            if session.is_alive()
-                && session.effort == req.effort
-                && session.system_hash == hash_system_prompts(&req.system)
-                && (resuming || (!session.has_any_pending_tools() && session.tools == req.tools))
-                && session.matches_history(&req.messages)
-            {
-                return Ok((session, owner));
+        if let Some(session) = candidate {
+            let resuming = session.has_any_pending_tools();
+            let rejection = if !session.is_alive() {
+                "process exited"
+            } else if session.effort != req.effort {
+                "effort changed"
+            } else if session.system_hash != hash_system_prompts(&req.system) {
+                "initial instructions changed"
+            } else if !resuming && session.tools != req.tools {
+                "tool definitions changed"
+            } else if !session.matches_history(&req.messages) {
+                "conversation prefix changed"
+            } else {
+                if req.session_key.is_none() {
+                    key.affinity = session.session_id.clone();
+                }
+                return Ok((session, key));
+            };
+            if resuming {
+                warn!(
+                    reason = rejection,
+                    messages = req.messages.len(),
+                    "replaying history instead of resuming a pending tool call"
+                );
             }
         }
 
@@ -274,9 +287,20 @@ impl Backend for ClaudeCodeBackend {
             || self.cfg.model_aliases.contains_key(bare)
     }
 
-    async fn invoke(&self, req: CanonicalRequest) -> Result<EventStream, GatewayError> {
+    async fn invoke(&self, mut req: CanonicalRequest) -> Result<EventStream, GatewayError> {
+        // Thinking is never pasted into the PTY. Clients can omit it from a
+        // full resend even when the stored Responses chain contains it.
+        req.messages.retain_mut(|message| {
+            if message.role == Role::Assistant {
+                message
+                    .content
+                    .retain(|block| !matches!(block, ContentBlock::Thinking { .. }));
+                return !message.content.is_empty();
+            }
+            true
+        });
         let resolved_model = self.resolve_model(&req.model);
-        let (mut session, conv_key) = self.acquire_session(&req, &resolved_model).await?;
+        let (mut session, mut conv_key) = self.acquire_session(&req, &resolved_model).await?;
         let idle = self.idle.clone();
         let max_rss_mb = self.cfg.max_session_rss_mb;
         let (tx, rx) = mpsc::channel::<CanonicalEvent>(64);
@@ -303,6 +327,9 @@ impl Backend for ClaudeCodeBackend {
                 return;
             }
             if !tx.is_closed() && session.is_alive() && !session.over_rss_limit(max_rss_mb) {
+                if session.has_any_pending_tools() {
+                    conv_key.affinity = session.session_id.clone();
+                }
                 idle.lock().await.insert(conv_key, session);
             }
         });

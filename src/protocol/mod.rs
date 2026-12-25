@@ -16,13 +16,43 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::error::GatewayError;
-use crate::ir::ContentBlock;
+use crate::ir::{ContentBlock, Message, Role};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
     Anthropic,
     Chat,
     Responses,
+}
+
+fn push_instruction(
+    system: &mut Vec<String>,
+    messages: &mut Vec<Message>,
+    role: &str,
+    blocks: Vec<ContentBlock>,
+    replied: bool,
+) {
+    if replied {
+        if !blocks.is_empty() {
+            let role = if role == "developer" {
+                Role::Developer
+            } else {
+                Role::System
+            };
+            messages.push(Message {
+                role,
+                content: blocks,
+            });
+        }
+    } else {
+        for block in blocks {
+            if let ContentBlock::Text { text } = block
+                && !text.trim().is_empty()
+            {
+                system.push(text);
+            }
+        }
+    }
 }
 
 fn openai_tool_output(value: Option<&Value>) -> Vec<ContentBlock> {
@@ -279,6 +309,47 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
+
+    #[test]
+    fn chat_and_messages_keep_mid_turn_instructions_out_of_the_startup_prompt() {
+        let tail = serde_json::json!([
+            {"role":"user","content":"request"},
+            {"role":"assistant","content":"answer"},
+            {"role":"developer","content":"context changed"},
+            {"role":"system","content":"new notice"},
+            {"role":"user","content":"continue"}
+        ]);
+        let mut chat_messages = tail.clone();
+        chat_messages.as_array_mut().unwrap().insert(
+            0,
+            serde_json::json!({"role":"developer","content":"initial"}),
+        );
+        let chat = chat::parse_request_value(
+            serde_json::json!({"model":"claude-test", "messages":chat_messages}),
+            "key".into(),
+            None,
+        )
+        .unwrap();
+        let messages = anthropic::parse_request_value(
+            serde_json::json!({"model":"claude-test", "system":"initial","messages":tail}),
+            "key".into(),
+            None,
+        )
+        .unwrap();
+        for req in [chat, messages] {
+            assert_eq!(req.system, ["initial"]);
+            assert_eq!(
+                req.messages.iter().map(|m| m.role).collect::<Vec<_>>(),
+                [
+                    Role::User,
+                    Role::Assistant,
+                    Role::Developer,
+                    Role::System,
+                    Role::User
+                ]
+            );
+        }
+    }
 
     #[test]
     fn chat_tool_outputs_retain_interleaved_images() {

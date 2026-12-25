@@ -1,4 +1,5 @@
 /target
 /work
+/tests/emulate/node_modules/
 config.toml
 .DS_Store

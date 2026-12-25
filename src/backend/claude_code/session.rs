@@ -677,7 +677,7 @@ impl ClaudeSession {
 
     pub async fn run_turn(
         &mut self,
-        messages: Vec<Message>,
+        mut messages: Vec<Message>,
         tools: Vec<ToolDef>,
         tx: mpsc::Sender<CanonicalEvent>,
     ) -> Result<(), GatewayError> {
@@ -686,19 +686,36 @@ impl ClaudeSession {
         let total_messages = messages.len();
         self.history_hash = history_hash(&messages);
         self.reply = ReplyDigest::default();
+        if self.delivered_messages > 0 {
+            let replies = messages[self.delivered_messages..]
+                .iter()
+                .take_while(|m| m.role == Role::Assistant)
+                .count();
+            messages.drain(..self.delivered_messages + replies);
+        }
         let mut early_results = HashMap::new();
         if self.has_any_pending_tools() {
+            // Queue new instructions and user input while Claude is still waiting.
+            // Releasing MCP first would let the next model request race ahead.
+            let mut results = Vec::new();
+            messages.retain_mut(|msg| {
+                results.extend(
+                    msg.content
+                        .extract_if(.., |b| matches!(b, ContentBlock::ToolResult { .. })),
+                );
+                !msg.content.is_empty()
+            });
+            if !messages.is_empty() {
+                let pieces = self.build_prompt_pieces(messages)?;
+                self.send_pieces(pieces).await?;
+            }
             let mut updated_tools = if self.tools != tools {
                 self.tools = tools;
                 self.tools.iter().map(McpTool::from).collect()
             } else {
                 Vec::new()
             };
-            for block in messages
-                .into_iter()
-                .skip(self.delivered_messages)
-                .flat_map(|msg| msg.content)
-            {
+            for block in results {
                 let ContentBlock::ToolResult {
                     tool_use_id,
                     content,
@@ -732,37 +749,33 @@ impl ClaudeSession {
 
     fn build_prompt_pieces(
         &self,
-        mut messages: Vec<Message>,
+        messages: Vec<Message>,
     ) -> Result<Vec<PromptPiece>, GatewayError> {
-        if self.delivered_messages > 0 {
-            let replies = messages
-                .iter()
-                .skip(self.delivered_messages)
-                .take_while(|m| m.role == Role::Assistant)
-                .count();
-            messages.drain(..self.delivered_messages + replies);
-        }
         let mut pieces = Vec::new();
         let mut text_buf = String::new();
         let mut img_counter = 0usize;
         let multiple = messages.len() > 1;
 
         for msg in messages {
-            if multiple {
+            let reminder = matches!(msg.role, Role::System | Role::Developer);
+            if multiple && !text_buf.is_empty() {
+                text_buf.push_str("\n\n");
+            }
+            if reminder {
+                text_buf.push_str("<system-reminder>\n");
+            } else if multiple {
                 let label = match msg.role {
-                    Role::User => "User",
                     Role::Assistant => "Assistant",
                     Role::Tool => "Tool",
-                    Role::System | Role::Developer => "System",
+                    _ => "User",
                 };
-                if !text_buf.is_empty() {
-                    text_buf.push_str("\n\n");
-                }
                 text_buf.push_str(&format!("[{label}]\n"));
             }
-
             for block in msg.content {
                 self.append_prompt_block(block, &mut text_buf, &mut pieces, &mut img_counter)?;
+            }
+            if reminder {
+                text_buf.push_str("\n</system-reminder>");
             }
         }
 
@@ -1507,79 +1520,7 @@ mod tests {
         fs::create_dir_all(cfg_dir.join("projects/fake")).unwrap();
 
         let script_path = tmp.path().join("fake-claude.py");
-        let script = r#"#!/usr/bin/env python3
-import json, os, socket, sys, termios, tty
-
-sid = ""
-for idx, arg in enumerate(sys.argv):
-    if arg == "--session-id" and idx + 1 < len(sys.argv):
-        sid = sys.argv[idx + 1]
-
-cfg = os.environ.get("CLAUDE_CONFIG_DIR", "")
-transcript = os.path.join(cfg, "projects", "fake", sid + ".jsonl")
-
-tools = json.loads(sys.argv[sys.argv.index("--mcp-config") + 1])["mcpServers"].get("tools")
-if tools:
-    _, sock_path, tools_path, listed = tools["args"]
-    with open(tools_path) as src:
-        calls = [{"type":"tool_use", "id":f"call_{i}", "name":"mcp__tools__"+t["name"], "input":{}}
-                 for i,t in enumerate(json.load(src))]
-    open(listed, "w").close()
-
-fd = sys.stdin.fileno()
-old = termios.tcgetattr(fd)
-tty.setraw(fd)
-try:
-    sys.stdout.write("\x1b[6n")
-    sys.stdout.write("Claude Code Ready\r\n❯\u00a0")
-    sys.stdout.flush()
-    turn = 0
-    buf = ""
-    while True:
-        ch = os.read(fd, 4096)
-        if not ch:
-            break
-        buf += ch.decode("utf-8", errors="ignore")
-        if "\x1b[200~" in buf and "\x1b[201~" in buf:
-            start = buf.index("\x1b[200~") + 6
-            end = buf.index("\x1b[201~", start)
-            pasted = buf[start:end]
-            sys.stdout.write(pasted)
-            sys.stdout.flush()
-            rest = buf[end + 6:]
-            if "\r" in rest:
-                turn += 1
-                buf = rest.split("\r", 1)[1]
-                with open(transcript, "a") as out:
-                    out.write(json.dumps({"type": "user", "message": {"role": "user", "content": pasted}}) + "\n")
-                    if tools and turn == 1:
-                        out.write(json.dumps({"type":"assistant", "message":{
-                            "id":"calls", "model":"claude-test", "content":calls}}) + "\n")
-                        out.flush()
-                        # A serial MCP host does not start the next call until it gets the prior result.
-                        for call in calls:
-                            with socket.socket(socket.AF_UNIX) as sock:
-                                sock.connect(sock_path)
-                                req = {"tool_call_id":call["id"], "name":call["name"], "arguments":call["input"]}
-                                sock.sendall((json.dumps(req) + "\n").encode())
-                                with sock.makefile() as stream, open(os.path.join(cfg,"results"),"a") as log:
-                                    log.write(stream.readline())
-                    out.write(json.dumps({
-                        "type": "assistant",
-                        "message": {
-                            "id": f"msg_turn_{turn}",
-                            "model": "claude-opus-4-6",
-                            "content": [{"type": "text", "text": f"reply-{turn}:{pasted.strip()}"}],
-                            "usage": {"input_tokens": 12, "output_tokens": 6}
-                        }
-                    }) + "\n")
-                    out.write(json.dumps({"type": "system", "subtype": "turn_duration", "durationMs": 50}) + "\n")
-                    out.flush()
-                sys.stdout.write("\r\n❯\u00a0")
-                sys.stdout.flush()
-finally:
-    termios.tcsetattr(fd, termios.TCSADRAIN, old)
-"#;
+        let script = include_str!("../../../tests/fixtures/claude.py");
         fs::write(&script_path, script).unwrap();
         fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1663,10 +1604,51 @@ finally:
     }
 
     #[tokio::test]
+    async fn responses_chain_reuses_a_pty_until_the_initial_prompt_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = ClaudeCodeBackend::init(fake_config(&tmp), tmp.path());
+        let store = mock_store(&tmp);
+        let mut parent = None::<String>;
+        for (instructions, expected_turn) in [("initial", 1), ("initial", 2), ("changed", 1)] {
+            let input = if parent.is_none() {
+                json!("original question")
+            } else {
+                json!([{"role":"developer","content":"workspace update"},
+                       {"role":"user","content":"next question"}])
+            };
+            let (req, ctx) = responses::parse_request_value(
+                json!({"model":"claude-test","previous_response_id":parent,"instructions":instructions,"input":input}),
+                "caller".into(), None, &store
+            ).unwrap();
+            parent = Some(ctx.response_id.clone());
+            let events = backend.invoke(req).await.unwrap();
+            let res = responses::render_json(ctx, store.clone(), events)
+                .await
+                .unwrap();
+            let body: Value =
+                serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 8192).await.unwrap())
+                    .unwrap();
+            let text = body["output"][0]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.starts_with(&format!("reply-{expected_turn}:")),
+                "{text}"
+            );
+            if expected_turn == 2 {
+                assert!(!text.contains("original question"));
+                assert!(text.contains("workspace update") && text.contains("next question"));
+            }
+            if instructions == "changed" {
+                assert!(text.contains("original question"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn parked_session_is_scoped_and_delivers_serial_results_in_order() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = fake_config(&tmp);
-        let results = cfg.config_dir.as_ref().unwrap().join("results");
+        let config_dir = cfg.config_dir.clone().unwrap();
+        let results = config_dir.join("results");
         let backend = ClaudeCodeBackend::init(cfg, tmp.path());
         let store = mock_store(&tmp);
         let tools = json!([{"name":"first"}, {"name":"second"}]);
@@ -1690,12 +1672,15 @@ finally:
             json!({
                 "model":"claude-test","previous_response_id":body["id"], "tools":tools,
                 "input":[
+                    {"role":"developer","content":"new workspace settings"},
                     {"type":"function_call_output", "call_id":calls[0]["call_id"], "output":"one"},
                     {"type":"function_call_output", "call_id":calls[1]["call_id"], "output":[
                         {"type":"input_text","text":"before"},
                         {"type":"input_image","image_url":"data:image/png;base64,YWJj"},
                         {"type":"input_text","text":"after"}
-                    ]}
+                    ]},
+                    {"role":"user","content":"check the screenshot too"},
+                    {"role":"system","content":"new context"}
                 ]
             }),
             "caller".into(),
@@ -1713,6 +1698,13 @@ finally:
                 Err(GatewayError::Busy(_))
             ));
         }
+        // An independent request reusing the affinity must leave both calls parked.
+        let mut side = resume.clone();
+        side.messages.truncate(1);
+        assert!(matches!(
+            backend.invoke(side).await,
+            Err(GatewayError::Busy(_))
+        ));
         let events = backend.invoke(resume).await.unwrap();
         let res = responses::render_json(ctx, store, events).await.unwrap();
         let body: Value =
@@ -1720,6 +1712,23 @@ finally:
                 .unwrap();
         assert_eq!(body["output"].as_array().unwrap().len(), 1);
         assert_eq!(body["output"][0]["type"], "message");
+        let transcripts = fs::read_dir(config_dir.join("projects/fake"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(transcripts.len(), 1);
+        let log = fs::read_to_string(transcripts[0].path()).unwrap();
+        let queued: Vec<_> = log
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .filter(|v| v["operation"] == "enqueue")
+            .collect();
+        assert_eq!(queued.len(), 1);
+        let text = queued[0]["content"].as_str().unwrap();
+        assert!(text.contains("<system-reminder>\nnew workspace settings\n</system-reminder>"));
+        assert!(text.contains("check the screenshot too"));
+        assert!(text.contains("<system-reminder>\nnew context\n</system-reminder>"));
+        assert!(!text.contains("start"));
         let replies: Vec<Value> = fs::read_to_string(results)
             .unwrap()
             .lines()

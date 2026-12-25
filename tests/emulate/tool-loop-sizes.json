@@ -1,0 +1,29 @@
+{
+  "initialInstructions": [20903,13394,4391,5710,3382,646,2959,2272,271,712,77],
+  "users": [[4975,1827],[171]],
+  "reminder": 77,
+  "turns": [
+    {"thinking":528,"text":107,"calls":[197,265],"outputs":[]},
+    {"thinking":357,"text":123,"calls":[144,307],"outputs":[2300,346]},
+    {"thinking":528,"text":111,"calls":[114,118],"outputs":[6024,3839]},
+    {"thinking":503,"text":99,"calls":[118,135],"outputs":[3543,4874]},
+    {"thinking":449,"text":112,"calls":[327,237],"outputs":[3089,1995]},
+    {"thinking":2310,"text":123,"calls":[150,227],"outputs":[22067,27992]},
+    {"thinking":5464,"text":272,"calls":[127,187],"outputs":[22422,27742]},
+    {"thinking":603,"text":188,"calls":[118,201],"outputs":[40213,40214]},
+    {"thinking":396,"text":216,"calls":[119,116],"outputs":[353,12004]},
+    {"thinking":762,"text":242,"calls":[123,147],"outputs":[35687,33152]},
+    {"thinking":752,"text":201,"calls":[138,171],"outputs":[21431,20553]},
+    {"thinking":521,"text":100,"calls":[160,168],"outputs":[18684,22571]},
+    {"thinking":467,"text":157,"calls":[179,168],"outputs":[25326,26761]},
+    {"thinking":419,"text":109,"calls":[184,131],"outputs":[21782,22570]},
+    {"thinking":29419,"text":190,"calls":[415,97],"outputs":[12486,26508]},
+    {"thinking":532,"text":129,"calls":[224,143],"outputs":[29813,1726]},
+    {"thinking":422,"text":134,"calls":[154,279],"outputs":[7305,40214]},
+    {"thinking":49743,"text":275,"calls":[516],"outputs":[11261,641]},
+    {"thinking":29617,"text":261,"calls":[488,492],"outputs":[1718]},
+    {"thinking":462,"text":211,"calls":[202],"outputs":[7537,8282]},
+    {"thinking":443,"text":177,"calls":[507],"outputs":[9854]},
+    {"thinking":555,"text":201,"calls":[800],"outputs":[2317]}
+  ]
+}

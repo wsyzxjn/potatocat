@@ -18,6 +18,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build libclang-dev
       - run: cargo test --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Replay incremental Claude tool calls on loopback
+        working-directory: tests/emulate
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
       - name: Test with boring-tls
         env:
           CMAKE_GENERATOR: Ninja

@@ -62,6 +62,7 @@ pub fn parse_request_value(
         let role = match item.get("role").and_then(Value::as_str).unwrap_or("user") {
             "assistant" => Role::Assistant,
             "system" => Role::System,
+            "developer" => Role::Developer,
             _ => Role::User,
         };
         let content = parse_content(item.get("content"));

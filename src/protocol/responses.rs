@@ -107,21 +107,18 @@ pub fn parse_request_value(
         }
     }
 
-    let session_key = session_hint
-        .or_else(|| {
-            obj.get("prompt_cache_key")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-        })
-        .or_else(|| prev_id.clone());
+    let affinity = session_hint.or_else(|| {
+        obj.get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    });
 
     let fresh_items = normalize_input_items(obj.remove("input"));
     drop(obj);
-    let mut fresh_system = Vec::new();
-    let mut fresh_messages = Vec::new();
-    append_items_to_messages(&fresh_items, &mut fresh_system, &mut fresh_messages);
-    drop(fresh_items);
-
+    let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
+    // Without an affinity header or explicit cache key, follow the root of the chain.
+    let mut root_id = response_id.clone();
+    let mut replied = false;
     let mut chain_chunks: Vec<(Vec<String>, Vec<Message>)> = Vec::new();
     if let Some(ref start_id) = prev_id {
         let mut visited = HashSet::new();
@@ -140,11 +137,26 @@ pub fn parse_request_value(
             if instructions.is_none() && stored.instructions.is_some() {
                 instructions = stored.instructions;
             }
+            root_id = node_id;
+            replied |= stored
+                .messages
+                .iter()
+                .any(|m| matches!(m.role, Role::Assistant | Role::Tool));
             let next_parent = stored.parent_id;
             chain_chunks.push((stored.system, stored.messages));
             cursor = next_parent;
         }
     }
+
+    let mut fresh_system = Vec::new();
+    let mut fresh_messages = Vec::new();
+    append_items_to_messages(
+        &fresh_items,
+        &mut fresh_system,
+        &mut fresh_messages,
+        replied,
+    );
+    drop(fresh_items);
 
     let delta_system = if should_store {
         fresh_system.clone()
@@ -169,7 +181,6 @@ pub fn parse_request_value(
     system.extend(fresh_system);
     extend_messages(&mut messages, fresh_messages);
 
-    let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
     let ctx = ResponsesContext {
         response_id,
         parent_id: prev_id,
@@ -189,7 +200,7 @@ pub fn parse_request_value(
         tools,
         effort,
         max_tokens,
-        session_key,
+        session_key: affinity.or(Some(root_id)),
         caller_scope,
     };
 
@@ -225,9 +236,23 @@ fn append_items_to_messages(
     items: &[Value],
     system: &mut Vec<String>,
     messages: &mut Vec<Message>,
+    mut replied: bool,
 ) {
     for item in items {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+        // Preserve the original position of instructions added during a conversation.
+        // A tool result or an empty reasoning item also marks a prior model reply.
+        replied |= item["role"] == "assistant"
+            || matches!(
+                item_type,
+                "function_call"
+                    | "function_call_output"
+                    | "custom_tool_call"
+                    | "custom_tool_call_output"
+                    | "tool_search_call"
+                    | "tool_search_output"
+                    | "reasoning"
+            );
         match item_type {
             "function_call" => {
                 let id = item
@@ -311,13 +336,7 @@ fn append_items_to_messages(
                 let blocks = super::openai_content(item.get("content"));
                 match role_str {
                     "system" | "developer" => {
-                        for block in blocks {
-                            if let ContentBlock::Text { text } = block
-                                && !text.trim().is_empty()
-                            {
-                                system.push(text);
-                            }
-                        }
+                        super::push_instruction(system, messages, role_str, blocks, replied);
                     }
                     "assistant" => {
                         if !blocks.is_empty() {
@@ -730,6 +749,7 @@ impl ResponsesFrameEmitter {
             &self.completed_output,
             &mut delta_system,
             &mut delta_messages,
+            true,
         );
         Some(StoredResponse {
             id: self.ctx.response_id.clone(),
@@ -921,6 +941,77 @@ mod tests {
         assert_eq!(req3.messages.len(), 5);
         assert_eq!(ctx3.parent_id.as_deref(), Some(resp2_id.as_str()));
         assert_eq!(ctx3.delta_messages.len(), 1);
+    }
+
+    #[test]
+    fn late_instructions_keep_the_initial_prompt_across_full_and_delta_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            DiskResponseStore::new(&StoreConfig {
+                state_dir: tmp.path().to_owned(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let parse = |body| parse_request_value(body, "caller".into(), None, &store).unwrap();
+        let mut history = vec![
+            json!({"role":"developer","content":"initial permissions"}),
+            json!({"role":"user","content":"begin"}),
+        ];
+        let (first, ctx) = parse(json!({"model":"claude-test", "input":history}));
+        let mut emitter = ResponsesFrameEmitter::new(ctx, store.clone());
+        emitter.push_event(CanonicalEvent::ToolUseComplete {
+            id: "one".into(),
+            name: "read".into(),
+            input: json!({}),
+        });
+        let (_, response) = emitter.finish();
+        history.extend_from_slice(response["output"].as_array().unwrap());
+        // The first item of a delta may itself be an instruction.
+        let tail = [
+            json!({"role":"developer","content":"updated workspace"}),
+            json!({"type":"function_call_output","call_id":"one","output":"ok"}),
+            json!({"role":"system","content":"updated settings"}),
+            json!({"role":"user","content":"focus on tests"}),
+        ];
+        history.extend_from_slice(&tail);
+        let (delta, ctx) = parse(
+            json!({"model":"claude-test","previous_response_id":response["id"],"input":tail}),
+        );
+        let (full, _) = parse(json!({"model":"claude-test","input":history}));
+        assert_eq!(first.system, ["initial permissions"]);
+        assert_eq!(delta.system, first.system);
+        assert_eq!(full.system, first.system);
+        assert_eq!(delta.session_key, first.session_key);
+        assert_eq!(
+            serde_json::to_value(&full.messages).unwrap(),
+            serde_json::to_value(&delta.messages).unwrap()
+        );
+        assert!(ctx.delta_system.is_empty());
+        assert_eq!(
+            ctx.delta_messages
+                .iter()
+                .map(|m| m.role)
+                .collect::<Vec<_>>(),
+            [Role::Developer, Role::Tool, Role::System, Role::User]
+        );
+        let mut emitter = ResponsesFrameEmitter::new(ctx, store.clone());
+        emitter.push_event(CanonicalEvent::TextDelta {
+            text: "done".into(),
+        });
+        let (_, next) = emitter.finish();
+        let (again, _) =
+            parse(json!({"model":"claude-test","previous_response_id":next["id"],"input":"more"}));
+        assert_eq!(again.system, first.system);
+        assert_eq!(again.session_key, first.session_key);
+        assert_eq!(
+            again
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::Developer)
+                .count(),
+            1
+        );
     }
 
     #[test]

@@ -28,6 +28,8 @@ Optional session affinity headers: `x-potatocat-session`, `x-magpie-session`, `x
 
 Send the full conversation or use `previous_response_id` for Responses requests. The gateway checks the caller, model, system prompt and history before reusing a PTY. Editing an earlier message starts a fresh PTY with the revised history. Tool results can interleave text and inline images.
 
+Initial instructions belong to the Claude Code startup prompt. After the first reply or tool call, new `developer` and `system` messages stay in the conversation as reminders. When tool results arrive alongside reminders or user messages, the gateway queues the new input before releasing the waiting MCP callbacks. Without a session header or `prompt_cache_key`, Responses uses the root response ID for session affinity.
+
 Each WebSocket accepts one active `response.create` at a time. An overlapping create receives an error with status `409` and code `response_in_progress`. To cancel, send `{"type":"response.interrupt"}` as JSON text or a zstd-compressed binary frame. Wait for `response.interrupted` before starting another turn. Disconnecting a streaming HTTP or WebSocket client also cancels its active turn.
 
 ## Configuration
@@ -94,6 +96,19 @@ sudo systemctl enable --now potatocat
 cargo test
 cargo build --release
 ```
+
+### Offline continuation tests
+
+The integration suite uses Node.js 24+, Python 3 and the AI service from [Vercel Emulate](https://github.com/vercel-labs/emulate/tree/main/packages/%40emulators/ai). Run it from the repository root after installing the Rust toolchain.
+
+```bash
+npm ci --prefix tests/emulate --ignore-scripts --no-audit --no-fund
+npm test --prefix tests/emulate
+```
+
+The suite starts the real gateway and Magpie plugin on loopback. A simulated Claude Code process handles PTY input and serial MCP callbacks, then sends Anthropic Messages to Emulate. Model discovery, warm-up and the TLS tap are disabled. No provider credentials are required.
+
+The long test reproduces 22 tool-calling rounds from an anonymized size profile, plus one final acknowledgement. It checks the WebSocket deltas, startup prompt, PTY count, tool IDs, results and delivery of each new reminder. A separate full-history test omits reasoning on alternate turns. These tests detect history replay and lost input. They do not measure subscription usage or vendor cache hits.
 
 ## Magpie Provider Plugin (`magpie-plugin/`)
 
