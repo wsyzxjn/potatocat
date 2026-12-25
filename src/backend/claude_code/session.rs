@@ -1,0 +1,1821 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::Child;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use regex::Regex;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixListener;
+use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc, oneshot};
+use tracing::{debug, warn};
+
+use crate::backend::claude_code::mcp_helper::{McpCallbackRequest, McpCallbackResponse, McpTool};
+use crate::backend::claude_code::proxy::{PROXY_CA_DIR_PREFIX, TapProxy};
+use crate::backend::claude_code::pty::{spawn_in_pty, terminate_process_group};
+use crate::backend::claude_code::tap::{MCP_TOOL_PREFIX, TapHandle};
+use crate::backend::claude_code::transcript::{TranscriptRow, TranscriptTail, normalize_tool_name};
+use crate::config::ClaudeCodeConfig;
+use crate::error::GatewayError;
+use crate::ir::{CanonicalEvent, ContentBlock, Message, Role, StopReason, ToolDef, Usage};
+
+const USER_MARK: &str = "[user message]\n";
+const MAX_SCREEN_BYTES: usize = 128 * 1024;
+const KEEP_SCREEN_BYTES: usize = 64 * 1024;
+const ASYNC_PTY_WRITE_THRESHOLD: usize = 4 * 1024;
+
+struct PasteExpectation {
+    tail_compact: String,
+    byte_len: usize,
+}
+
+impl PasteExpectation {
+    fn from_text(text: &str) -> Option<Self> {
+        if text.is_empty() {
+            return None;
+        }
+        let tail_line = text.trim().rsplit('\n').next().unwrap_or("").trim();
+        let mut tail_chars: Vec<char> = tail_line.chars().rev().take(16).collect();
+        tail_chars.reverse();
+        let tail_snippet: String = tail_chars.into_iter().collect();
+        let tail_compact = tail_snippet
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(Self {
+            tail_compact,
+            byte_len: text.len(),
+        })
+    }
+}
+
+pub struct PendingToolCall {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub responder: oneshot::Sender<McpCallbackResponse>,
+}
+
+pub struct ClaudeSession {
+    _slot: OwnedSemaphorePermit,
+    pub session_id: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub system_hash: [u8; 32],
+    pub tools: Vec<ToolDef>,
+    pub last_used: Instant,
+    pub parked_since: Option<Instant>,
+    run_dir: tempfile::TempDir,
+    pty_writer: Arc<Mutex<File>>,
+    screen: Arc<Mutex<Vec<u8>>>,
+    screen_notify: Arc<Notify>,
+    child: Arc<Mutex<Option<Child>>>,
+    exited: Arc<Mutex<Option<String>>>,
+    exit_notify: Arc<Notify>,
+    tap: Option<TapHandle>,
+    transcript: TranscriptTail,
+    buffered_rows: VecDeque<TranscriptRow>,
+    mcp_rx: mpsc::UnboundedReceiver<PendingToolCall>,
+    // An announced tool may not reach MCP until the previous callback is answered.
+    pending_tools: HashMap<String, Option<oneshot::Sender<McpCallbackResponse>>>,
+    mcp_task: tokio::task::JoinHandle<()>,
+    listed_file: Option<PathBuf>,
+    user_rows_seen: usize,
+    busy: bool,
+    auto_trust: bool,
+    turn_timeout: Duration,
+    delivered_messages: usize,
+    history_hash: [u8; 32],
+    reply: ReplyDigest,
+}
+
+#[derive(Debug)]
+struct PromptPiece {
+    text: Option<String>,
+    image_path: Option<PathBuf>,
+}
+
+pub fn hash_system_prompts(system: &[String]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    for part in system {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hasher.finalize().into()
+}
+
+// Hash the canonical input directly, without retaining a copy of the conversation.
+fn history_hash(messages: &[Message]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(&mut hasher, messages).expect("serializable IR");
+    hasher.finalize().into()
+}
+
+// Clients may omit thinking or split the same assistant text into different chunks.
+#[derive(Default, Clone)]
+struct ReplyDigest {
+    text: Sha256,
+    tools: Sha256,
+}
+
+impl ReplyDigest {
+    fn tool(&mut self, id: &str, name: &str, input: &Value) {
+        serde_json::to_writer(&mut self.tools, &(id, name, input)).expect("serializable tool");
+    }
+
+    fn record(&mut self, event: &CanonicalEvent) {
+        match event {
+            CanonicalEvent::TextDelta { text } => self.text.update(text),
+            CanonicalEvent::ToolUseComplete { id, name, input } => self.tool(id, name, input),
+            _ => {}
+        }
+    }
+
+    fn matches(&self, replies: &[Message]) -> bool {
+        let mut received = Self::default();
+        for block in replies.iter().flat_map(|msg| &msg.content) {
+            match block {
+                ContentBlock::Text { text } => received.text.update(text),
+                ContentBlock::ToolUse { id, name, input } => received.tool(id, name, input),
+                ContentBlock::Thinking { .. } => {}
+                _ => return false,
+            }
+        }
+        self.text.clone().finalize() == received.text.finalize()
+            && self.tools.clone().finalize() == received.tools.finalize()
+    }
+}
+
+fn mcp_content(content: Vec<ContentBlock>) -> Value {
+    let mut parts: Vec<Value> = content
+        .into_iter()
+        .filter_map(|part| match part {
+            ContentBlock::Text { text } => Some(json!({"type": "text", "text": text})),
+            ContentBlock::Image { media_type, data } => Some(json!({
+                "type": "image", "data": data, "mimeType": media_type
+            })),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        parts.push(json!({"type":"text", "text":""}));
+    }
+    Value::Array(parts)
+}
+
+impl ClaudeSession {
+    pub async fn spawn(
+        cfg: &ClaudeCodeConfig,
+        model: &str,
+        effort: Option<&str>,
+        system: &[String],
+        tools: &[ToolDef],
+        tap_proxy: Option<&TapProxy>,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<Self, GatewayError> {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let run_dir = tempfile::Builder::new()
+            .prefix("potatocat-run-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .map_err(|err| GatewayError::Internal(format!("create run dir: {err}")))?;
+
+        let (tap_handle, tap_env) = if let Some(proxy) = tap_proxy {
+            let (handle, env) = TapHandle::attach(proxy, &session_id);
+            (Some(handle), env)
+        } else {
+            (None, Vec::new())
+        };
+
+        let (mcp_tx, mcp_rx) = mpsc::unbounded_channel::<PendingToolCall>();
+        let socket_path = run_dir.path().join("mcp.sock");
+        let listener = UnixListener::bind(&socket_path)
+            .map_err(|err| GatewayError::Internal(format!("bind mcp socket: {err}")))?;
+        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
+
+        let mut args = vec!["--model".to_string(), model.to_string()];
+        let mut allowed_tools = Vec::new();
+
+        if !cfg.builtin_tools.is_empty() {
+            let joined = cfg.builtin_tools.join(",");
+            args.push("--tools".to_string());
+            args.push(joined);
+            for item in &cfg.builtin_tools {
+                allowed_tools.push(item.clone());
+            }
+        } else {
+            args.push("--tools".to_string());
+            args.push(String::new());
+        }
+
+        let mut listed_file = None;
+        if !tools.is_empty() {
+            let tools_path = run_dir.path().join("tools.json");
+            let listed_path = run_dir.path().join("listed");
+            let mcp_tools: Vec<McpTool> = tools.iter().map(McpTool::from).collect();
+            let tools_json = serde_json::to_vec(&mcp_tools)
+                .map_err(|err| GatewayError::Internal(format!("serialize tools: {err}")))?;
+            fs::write(&tools_path, tools_json)
+                .map_err(|err| GatewayError::Internal(format!("write tools.json: {err}")))?;
+            let _ = fs::set_permissions(&tools_path, fs::Permissions::from_mode(0o600));
+
+            let self_exe = std::env::current_exe()
+                .map_err(|err| GatewayError::Internal(format!("resolve current exe: {err}")))?;
+            let mcp_cfg = json!({
+                "mcpServers": {
+                    "tools": {
+                        "command": self_exe.to_string_lossy(),
+                        "args": [
+                            "mcp-helper",
+                            socket_path.to_string_lossy(),
+                            tools_path.to_string_lossy(),
+                            listed_path.to_string_lossy()
+                        ]
+                    }
+                }
+            });
+            args.push("--strict-mcp-config".to_string());
+            args.push("--mcp-config".to_string());
+            args.push(mcp_cfg.to_string());
+            allowed_tools.push("mcp__tools".to_string());
+            listed_file = Some(listed_path);
+        } else {
+            args.push("--strict-mcp-config".to_string());
+            args.push("--mcp-config".to_string());
+            args.push(json!({"mcpServers": {}}).to_string());
+        }
+
+        args.push("--setting-sources".to_string());
+        args.push(String::new());
+        args.push("--settings".to_string());
+        args.push(
+            json!({
+                "disableDeepLinkRegistration": "disable",
+                "showThinkingSummaries": true,
+                "workflowKeywordTriggerEnabled": false
+            })
+            .to_string(),
+        );
+
+        if let Some(eff) = effort
+            && !eff.is_empty()
+        {
+            args.push("--effort".to_string());
+            args.push(eff.to_string());
+        }
+
+        args.push("--session-id".to_string());
+        args.push(session_id.clone());
+
+        if !system.is_empty() {
+            let prompt_path = run_dir.path().join("append-system.md");
+            fs::write(&prompt_path, system.join("\n\n"))
+                .map_err(|err| GatewayError::Internal(format!("write system prompt: {err}")))?;
+            let _ = fs::set_permissions(&prompt_path, fs::Permissions::from_mode(0o600));
+            args.push("--append-system-prompt-file".to_string());
+            args.push(prompt_path.to_string_lossy().into_owned());
+        }
+
+        args.push("--disable-slash-commands".to_string());
+        args.push("--permission-mode".to_string());
+        args.push("default".to_string());
+        if !allowed_tools.is_empty() {
+            args.push("--allowedTools".to_string());
+            args.push(allowed_tools.join(","));
+        }
+        args.push("--no-chrome".to_string());
+
+        let env = build_claude_env(cfg, &tap_env);
+        let config_dir = resolve_claude_config_dir(cfg);
+        let projects_dir = config_dir.join("projects");
+        let transcript = TranscriptTail::new(projects_dir, session_id.clone());
+
+        let workdir = cfg.workdir.as_deref().unwrap_or_else(|| run_dir.path());
+        let _ = fs::create_dir_all(workdir);
+
+        let (master, mut child) =
+            spawn_in_pty(&cfg.binary, &args, &env, Some(workdir)).map_err(|err| {
+                GatewayError::Internal(format!(
+                    "failed to spawn claude binary {}: {err}",
+                    cfg.binary.display()
+                ))
+            })?;
+
+        let mut reader_fd = master.try_clone().map_err(|err| {
+            terminate_process_group(&mut child, Duration::ZERO);
+            GatewayError::Internal(format!("clone pty master: {err}"))
+        })?;
+        let pty_writer = Arc::new(Mutex::new(master));
+        let screen = Arc::new(Mutex::new(Vec::<u8>::with_capacity(64 * 1024)));
+        let screen_notify = Arc::new(Notify::new());
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+        let exited = Arc::new(Mutex::new(None));
+        let exit_notify = Arc::new(Notify::new());
+
+        {
+            let writer_ref = pty_writer.clone();
+            let screen_ref = screen.clone();
+            let notify_ref = screen_notify.clone();
+            let child_ref = child_arc.clone();
+            let exited_ref = exited.clone();
+            let exit_notify_ref = exit_notify.clone();
+
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    match reader_fd.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(count) => {
+                            let slice = &buf[..count];
+                            if contains_bytes(slice, b"\x1b[6n")
+                                && let Ok(mut writer) = writer_ref.lock()
+                            {
+                                let _ = writer.write_all(b"\x1b[1;1R");
+                            }
+                            if (contains_bytes(slice, b"\x1b[c")
+                                || contains_bytes(slice, b"\x1b[0c"))
+                                && let Ok(mut writer) = writer_ref.lock()
+                            {
+                                let _ = writer.write_all(b"\x1b[?62;c");
+                            }
+                            if let Ok(mut scr) = screen_ref.lock() {
+                                scr.extend_from_slice(slice);
+                                if scr.len() > MAX_SCREEN_BYTES {
+                                    let keep = scr.len() - KEEP_SCREEN_BYTES;
+                                    scr.drain(..keep);
+                                }
+                            }
+                            notify_ref.notify_waiters();
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let status_text = if let Ok(mut guard) = child_ref.lock() {
+                    if let Some(proc_child) = guard.as_mut() {
+                        match proc_child.wait() {
+                            Ok(status) => format!("exited with {status}"),
+                            Err(err) => format!("wait error: {err}"),
+                        }
+                    } else {
+                        "terminated".to_string()
+                    }
+                } else {
+                    "ended".to_string()
+                };
+                if let Ok(mut guard) = exited_ref.lock() {
+                    *guard = Some(status_text);
+                }
+                exit_notify_ref.notify_waiters();
+            });
+        }
+
+        let mut session = Self {
+            _slot: slot,
+            session_id,
+            model: model.to_string(),
+            effort: effort.map(ToOwned::to_owned),
+            system_hash: hash_system_prompts(system),
+            tools: tools.to_vec(),
+            last_used: Instant::now(),
+            parked_since: None,
+            run_dir,
+            pty_writer,
+            screen,
+            screen_notify,
+            child: child_arc,
+            exited,
+            exit_notify,
+            tap: tap_handle,
+            transcript,
+            buffered_rows: VecDeque::new(),
+            mcp_rx,
+            pending_tools: HashMap::new(),
+            mcp_task: tokio::spawn(run_mcp_socket_server(listener, mcp_tx)),
+            listed_file,
+            user_rows_seen: 0,
+            busy: false,
+            auto_trust: cfg.auto_trust,
+            turn_timeout: Duration::from_secs(cfg.turn_timeout_secs),
+            delivered_messages: 0,
+            history_hash: [0; 32],
+            reply: ReplyDigest::default(),
+        };
+
+        session
+            .wait_ready(Duration::from_secs(cfg.ready_timeout_secs))
+            .await?;
+        debug!(session_id = %session.session_id, model = %session.model, "claude PTY session ready");
+        Ok(session)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.exited
+            .lock()
+            .map(|guard| guard.is_none())
+            .unwrap_or(false)
+    }
+
+    pub fn over_rss_limit(&self, limit_mb: u64) -> bool {
+        limit_mb > 0
+            && !self.has_any_pending_tools()
+            && self
+                .child_rss_bytes()
+                .is_some_and(|rss| rss > limit_mb.saturating_mul(1024 * 1024))
+    }
+
+    pub fn matches_history(&self, messages: &[Message]) -> bool {
+        let Some((prefix, rest)) = messages.split_at_checked(self.delivered_messages) else {
+            return false;
+        };
+        let replies = rest
+            .iter()
+            .take_while(|m| m.role == Role::Assistant)
+            .count();
+        rest.len() > replies
+            && history_hash(prefix) == self.history_hash
+            && self.reply.matches(&rest[..replies])
+    }
+
+    pub fn child_rss_bytes(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let pid = self
+                .child
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|c| c.id()))?;
+            let statm = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
+            let rss_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if page_size <= 0 {
+                return None;
+            }
+            Some(rss_pages.saturating_mul(page_size as u64))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    pub fn has_pending_tool(&self, call_id: &str) -> bool {
+        self.pending_tools.contains_key(call_id)
+    }
+
+    pub fn has_any_pending_tools(&self) -> bool {
+        !self.pending_tools.is_empty()
+    }
+
+    fn plain_screen(&self) -> String {
+        let raw = self
+            .screen
+            .lock()
+            .map(|buf| String::from_utf8_lossy(&buf).into_owned())
+            .unwrap_or_default();
+        strip_ansi(&raw)
+    }
+
+    fn clear_screen(&self) {
+        if let Ok(mut buf) = self.screen.lock() {
+            buf.clear();
+        }
+    }
+
+    fn last_screen_snippet(&self) -> String {
+        let cleaned: String = self
+            .plain_screen()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if cleaned.len() > 500 {
+            cleaned[cleaned.len() - 500..].to_string()
+        } else {
+            cleaned
+        }
+    }
+
+    fn write_pty(&self, bytes: &[u8]) -> Result<(), GatewayError> {
+        let mut guard = self
+            .pty_writer
+            .lock()
+            .map_err(|_| GatewayError::Internal("pty writer lock poisoned".to_string()))?;
+        guard
+            .write_all(bytes)
+            .map_err(|err| GatewayError::Upstream {
+                status: 502,
+                message: format!("pty write failed: {err}"),
+            })?;
+        let _ = guard.flush();
+        Ok(())
+    }
+
+    async fn write_pty_paste(&self, text: String) -> Result<(), GatewayError> {
+        let is_small = text.len() <= ASYNC_PTY_WRITE_THRESHOLD;
+        let writer = self.pty_writer.clone();
+        let do_write = move || -> Result<(), GatewayError> {
+            let mut guard = writer
+                .lock()
+                .map_err(|_| GatewayError::Internal("pty writer lock poisoned".to_string()))?;
+            guard
+                .write_all(b"\x1b[200~")
+                .and_then(|_| guard.write_all(text.as_bytes()))
+                .and_then(|_| guard.write_all(b"\x1b[201~"))
+                .map_err(|err| GatewayError::Upstream {
+                    status: 502,
+                    message: format!("pty write failed: {err}"),
+                })?;
+            let _ = guard.flush();
+            Ok(())
+        };
+        if is_small {
+            return do_write();
+        }
+        tokio::task::spawn_blocking(do_write)
+            .await
+            .map_err(|err| GatewayError::Internal(format!("pty write task failed: {err}")))?
+    }
+
+    fn tools_listed(&self) -> bool {
+        match &self.listed_file {
+            None => true,
+            Some(path) => path.exists(),
+        }
+    }
+
+    async fn wait_ready(&mut self, timeout: Duration) -> Result<(), GatewayError> {
+        let deadline = Instant::now() + timeout;
+        static SIGN_IN_RE: OnceLock<Regex> = OnceLock::new();
+        static FIRST_RUN_RE: OnceLock<Regex> = OnceLock::new();
+        static TRUST_NO_RE: OnceLock<Regex> = OnceLock::new();
+        static TRUST_YES_RE: OnceLock<Regex> = OnceLock::new();
+
+        let sign_in_re = SIGN_IN_RE.get_or_init(|| {
+            Regex::new(
+                r"Select login method|Log in with your Claude account|claude\.ai/oauth/authorize",
+            )
+            .unwrap()
+        });
+        let first_run_re = FIRST_RUN_RE
+            .get_or_init(|| Regex::new(r"Security notes:.*Press Enter to continue").unwrap());
+        let trust_no_re = TRUST_NO_RE.get_or_init(|| Regex::new(r"❯\s*No,\s*exit").unwrap());
+        let trust_yes_re = TRUST_YES_RE.get_or_init(|| Regex::new(r"❯\s*Yes,\s*I trust").unwrap());
+
+        let mut trust_answered = 0usize;
+        let mut yes_since: Option<Instant> = None;
+        let mut last_down: Option<Instant> = None;
+        let mut saw_prompt = false;
+
+        loop {
+            if let Some(reason) = self.exited.lock().ok().and_then(|guard| guard.clone()) {
+                return Err(GatewayError::Upstream {
+                    status: 502,
+                    message: format!(
+                        "Claude Code exited before prompt ({reason}): {}",
+                        self.last_screen_snippet()
+                    ),
+                });
+            }
+
+            let plain = self.plain_screen();
+            let compact = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+
+            if sign_in_re.is_match(&plain) {
+                return Err(GatewayError::Upstream {
+                    status: 401,
+                    message: format!(
+                        "Claude Code requires interactive sign-in: {}",
+                        self.last_screen_snippet()
+                    ),
+                });
+            }
+            if first_run_re.is_match(&compact) {
+                return Err(GatewayError::Upstream {
+                    status: 502,
+                    message: format!(
+                        "Claude Code first-run onboarding incomplete: {}",
+                        self.last_screen_snippet()
+                    ),
+                });
+            }
+            if plain.contains("trust this folder") {
+                if !self.auto_trust {
+                    return Err(GatewayError::Upstream {
+                        status: 502,
+                        message: "Claude Code asked to trust workdir and auto_trust is false"
+                            .to_string(),
+                    });
+                }
+                if trust_answered < 3 {
+                    let no_pos = last_match_start(trust_no_re, &plain);
+                    let yes_pos = last_match_start(trust_yes_re, &plain);
+                    if yes_pos > no_pos {
+                        let started = *yes_since.get_or_insert_with(Instant::now);
+                        if started.elapsed() >= Duration::from_millis(300) {
+                            trust_answered += 1;
+                            yes_since = None;
+                            self.clear_screen();
+                            self.write_pty(b"\r")?;
+                        }
+                    } else if no_pos >= 0 {
+                        yes_since = None;
+                        let can_down = last_down
+                            .map(|ts| ts.elapsed() >= Duration::from_secs(1))
+                            .unwrap_or(true);
+                        if can_down {
+                            last_down = Some(Instant::now());
+                            self.write_pty(b"\x1b[B")?;
+                        }
+                    }
+                }
+            } else if plain.contains("keep browser tools off") {
+                self.clear_screen();
+                self.write_pty(b"\x1b")?;
+            } else if plain.contains("Choose the text style") {
+                self.clear_screen();
+                self.write_pty(b"\r")?;
+            } else if plain.contains("❯\u{00a0}") {
+                if self.tools_listed() {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    return Ok(());
+                }
+                saw_prompt = true;
+            }
+
+            if Instant::now() >= deadline {
+                if saw_prompt {
+                    return Err(GatewayError::Upstream {
+                        status: 504,
+                        message: format!(
+                            "Claude Code showed prompt but MCP tools were not listed within {}s",
+                            timeout.as_secs()
+                        ),
+                    });
+                }
+                return Err(GatewayError::Upstream {
+                    status: 504,
+                    message: format!(
+                        "Claude Code did not become ready within {}s: {}",
+                        timeout.as_secs(),
+                        self.last_screen_snippet()
+                    ),
+                });
+            }
+
+            tokio::select! {
+                _ = self.screen_notify.notified() => {}
+                _ = self.exit_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+        }
+    }
+
+    pub async fn run_turn(
+        &mut self,
+        messages: Vec<Message>,
+        tools: Vec<ToolDef>,
+        tx: mpsc::Sender<CanonicalEvent>,
+    ) -> Result<(), GatewayError> {
+        self.last_used = Instant::now();
+        self.parked_since = None;
+        let total_messages = messages.len();
+        self.history_hash = history_hash(&messages);
+        self.reply = ReplyDigest::default();
+        let mut early_results = HashMap::new();
+        if self.has_any_pending_tools() {
+            let mut updated_tools = if self.tools != tools {
+                self.tools = tools;
+                self.tools.iter().map(McpTool::from).collect()
+            } else {
+                Vec::new()
+            };
+            for block in messages
+                .into_iter()
+                .skip(self.delivered_messages)
+                .flat_map(|msg| msg.content)
+            {
+                let ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } = block
+                else {
+                    continue;
+                };
+                let Some(responder) = self.pending_tools.remove(&tool_use_id) else {
+                    continue;
+                };
+                let response = McpCallbackResponse {
+                    content: mcp_content(content),
+                    is_error,
+                    tools: std::mem::take(&mut updated_tools),
+                };
+                if let Some(responder) = responder {
+                    let _ = responder.send(response);
+                } else {
+                    early_results.insert(tool_use_id, response);
+                }
+            }
+        } else {
+            drop(tools);
+            let pieces = self.build_prompt_pieces(messages)?;
+            self.send_pieces(pieces).await?;
+        }
+        self.delivered_messages = total_messages;
+        self.stream_turn_events(tx, early_results).await
+    }
+
+    fn build_prompt_pieces(
+        &self,
+        mut messages: Vec<Message>,
+    ) -> Result<Vec<PromptPiece>, GatewayError> {
+        if self.delivered_messages > 0 {
+            let replies = messages
+                .iter()
+                .skip(self.delivered_messages)
+                .take_while(|m| m.role == Role::Assistant)
+                .count();
+            messages.drain(..self.delivered_messages + replies);
+        }
+        let mut pieces = Vec::new();
+        let mut text_buf = String::new();
+        let mut img_counter = 0usize;
+        let multiple = messages.len() > 1;
+
+        for msg in messages {
+            if multiple {
+                let label = match msg.role {
+                    Role::User => "User",
+                    Role::Assistant => "Assistant",
+                    Role::Tool => "Tool",
+                    Role::System | Role::Developer => "System",
+                };
+                if !text_buf.is_empty() {
+                    text_buf.push_str("\n\n");
+                }
+                text_buf.push_str(&format!("[{label}]\n"));
+            }
+
+            for block in msg.content {
+                self.append_prompt_block(block, &mut text_buf, &mut pieces, &mut img_counter)?;
+            }
+        }
+
+        if !text_buf.is_empty() || pieces.is_empty() {
+            pieces.push(PromptPiece {
+                text: Some(if text_buf.trim().is_empty() {
+                    ".".to_string()
+                } else {
+                    text_buf
+                }),
+                image_path: None,
+            });
+        }
+        Ok(pieces)
+    }
+
+    fn append_prompt_block(
+        &self,
+        block: ContentBlock,
+        text_buf: &mut String,
+        pieces: &mut Vec<PromptPiece>,
+        img_counter: &mut usize,
+    ) -> Result<(), GatewayError> {
+        match block {
+            ContentBlock::Text { text } if !text.is_empty() => {
+                if !text_buf.is_empty() && !text_buf.ends_with('\n') {
+                    text_buf.push_str("\n\n");
+                }
+                if text_buf.is_empty() {
+                    *text_buf = text;
+                } else {
+                    text_buf.push_str(&text);
+                }
+            }
+            ContentBlock::Image { media_type, data } => {
+                if !text_buf.is_empty() {
+                    text_buf.push_str("\n\n");
+                    pieces.push(PromptPiece {
+                        text: Some(std::mem::take(text_buf)),
+                        image_path: None,
+                    });
+                }
+                *img_counter += 1;
+                pieces.push(PromptPiece {
+                    text: None,
+                    image_path: Some(self.write_temp_image(*img_counter, &media_type, &data)?),
+                });
+            }
+            ContentBlock::ToolUse { id, name, input } => {
+                text_buf.push_str(&format!("\n[tool_call {name} id={id}]: {input}\n"));
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => {
+                text_buf.push_str(&format!(
+                    "\n[tool_result id={tool_use_id} error={is_error}]:\n"
+                ));
+                for part in content {
+                    self.append_prompt_block(part, text_buf, pieces, img_counter)?;
+                }
+                if !text_buf.is_empty() {
+                    text_buf.push('\n');
+                }
+            }
+            ContentBlock::Text { .. } | ContentBlock::Thinking { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn write_temp_image(
+        &self,
+        index: usize,
+        media_type: &str,
+        data: &str,
+    ) -> Result<PathBuf, GatewayError> {
+        let ext = match media_type {
+            "image/png" => "png",
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/gif" => "gif",
+            "image/webp" => "webp",
+            other => {
+                return Err(GatewayError::BadRequest(format!(
+                    "unsupported image media type: {other}"
+                )));
+            }
+        };
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|err| GatewayError::BadRequest(format!("invalid base64 image: {err}")))?;
+        let img_dir = self.run_dir.path().join("images");
+        fs::create_dir_all(&img_dir)
+            .map_err(|err| GatewayError::Internal(format!("create image dir: {err}")))?;
+        let path = img_dir.join(format!("image-{index}.{ext}"));
+        fs::write(&path, decoded)
+            .map_err(|err| GatewayError::Internal(format!("write image file: {err}")))?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        Ok(path)
+    }
+
+    async fn send_pieces(&mut self, pieces: Vec<PromptPiece>) -> Result<(), GatewayError> {
+        let before_rows = self.user_rows_seen;
+        let mut expectation: Option<PasteExpectation> = None;
+        let mut image_count = 0usize;
+        static IMAGE_RE: OnceLock<Regex> = OnceLock::new();
+        let image_re = IMAGE_RE.get_or_init(|| Regex::new(r"\[Image #(\d+)\]").unwrap());
+
+        for (idx, piece) in pieces.into_iter().enumerate() {
+            if let Some(img_path) = piece.image_path {
+                expectation = None;
+                self.clear_screen();
+                self.write_pty_paste(img_path.to_string_lossy().into_owned())
+                    .await?;
+                let img_deadline = Instant::now() + Duration::from_secs(10);
+                let mut taken = false;
+                while Instant::now() < img_deadline {
+                    let plain = self.plain_screen();
+                    for cap in image_re.captures_iter(&plain) {
+                        if let Some(num) = cap.get(1).and_then(|m| m.as_str().parse::<usize>().ok())
+                            && num > image_count
+                        {
+                            image_count = num;
+                            taken = true;
+                            break;
+                        }
+                    }
+                    if taken {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                if !taken {
+                    return Err(GatewayError::Upstream {
+                        status: 502,
+                        message: format!(
+                            "Claude Code did not accept pasted image: {}",
+                            self.last_screen_snippet()
+                        ),
+                    });
+                }
+                continue;
+            }
+
+            if let Some(raw_text) = piece.text {
+                let prepared = if idx == 0 {
+                    pasteable_text(raw_text, self.busy)
+                } else {
+                    clean_paste(raw_text)
+                };
+                expectation = PasteExpectation::from_text(&prepared);
+                self.clear_screen();
+                self.write_pty_paste(prepared).await?;
+            }
+        }
+
+        if let Some(exp) = expectation {
+            self.wait_paste_shown(&exp).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        for _attempt in 0..4 {
+            self.write_pty(b"\r")?;
+            let wait_until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < wait_until {
+                for row in self.transcript.poll() {
+                    if matches!(row, TranscriptRow::UserPromptSeen) {
+                        self.user_rows_seen += 1;
+                        self.busy = true;
+                    } else {
+                        self.buffered_rows.push_back(row);
+                    }
+                }
+                if self.user_rows_seen > before_rows {
+                    let _ = fs::remove_dir_all(self.run_dir.path().join("images"));
+                    return Ok(());
+                }
+                if let Some(reason) = self.exited.lock().ok().and_then(|guard| guard.clone()) {
+                    return Err(GatewayError::Upstream {
+                        status: 502,
+                        message: format!("Claude Code exited after paste ({reason})"),
+                    });
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        let _ = fs::remove_dir_all(self.run_dir.path().join("images"));
+        Err(GatewayError::Upstream {
+            status: 504,
+            message: format!(
+                "Claude Code did not accept pasted message: {}",
+                self.last_screen_snippet()
+            ),
+        })
+    }
+
+    async fn wait_paste_shown(&self, expectation: &PasteExpectation) -> Result<(), GatewayError> {
+        let wait_secs = 10 + (expectation.byte_len / (64 * 1024)) as u64;
+        let deadline = Instant::now() + Duration::from_secs(wait_secs);
+
+        while Instant::now() < deadline {
+            if let Some(reason) = self.exited.lock().ok().and_then(|guard| guard.clone()) {
+                return Err(GatewayError::Upstream {
+                    status: 502,
+                    message: format!("Claude Code exited while receiving paste ({reason})"),
+                });
+            }
+            let plain = self.plain_screen();
+            if plain.contains("Pasted text") {
+                return Ok(());
+            }
+            if !expectation.tail_compact.is_empty() {
+                let compact = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+                if compact.contains(&expectation.tail_compact) {
+                    return Ok(());
+                }
+            }
+            tokio::select! {
+                _ = self.screen_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn interrupt_turn(&mut self) {
+        self.busy = false;
+        let _ = self.write_pty(b"\x1b");
+        debug!(session_id = %self.session_id, "sent Escape to interrupt claude turn");
+    }
+
+    async fn stream_turn_events(
+        &mut self,
+        tx: mpsc::Sender<CanonicalEvent>,
+        mut early_results: HashMap<String, McpCallbackResponse>,
+    ) -> Result<(), GatewayError> {
+        let deadline = Instant::now() + self.turn_timeout;
+        let mut last_usage = Usage::default();
+        let mut emitted_tools: HashSet<String> = HashSet::new();
+        let mut expected_tool_ids: HashSet<String> = HashSet::new();
+        let mut first_tool_at: Option<Instant> = None;
+        let mut last_tool_at: Option<Instant> = None;
+        let mut tap_events = Vec::new();
+
+        loop {
+            if let Some(ref mut tap) = self.tap {
+                tap_events.extend(tap.drain_events());
+            }
+            for ev in tap_events.drain(..) {
+                match &ev {
+                    CanonicalEvent::UsageUpdate(usage)
+                    | CanonicalEvent::MessageStart { usage, .. } => last_usage = usage.clone(),
+                    CanonicalEvent::ToolUseComplete { id, .. } => {
+                        expected_tool_ids.insert(id.clone());
+                        if !emitted_tools.insert(id.clone()) {
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+                self.reply.record(&ev);
+                if tx.send(ev).await.is_err() {
+                    return Ok(());
+                }
+            }
+
+            while let Ok(call) = self.mcp_rx.try_recv() {
+                if let Some(response) = early_results.remove(&call.call_id) {
+                    let _ = call.responder.send(response);
+                    continue;
+                }
+                let clean_name = normalize_tool_name(&call.name);
+                let call_id = call.call_id.clone();
+                self.pending_tools
+                    .insert(call_id.clone(), Some(call.responder));
+                if !emitted_tools.contains(&call_id) {
+                    emitted_tools.insert(call_id.clone());
+                    self.reply.tool(&call_id, &clean_name, &call.arguments);
+                    let _ = tx
+                        .send(CanonicalEvent::ToolUseComplete {
+                            id: call_id,
+                            name: clean_name,
+                            input: call.arguments,
+                        })
+                        .await;
+                }
+                let now = Instant::now();
+                if first_tool_at.is_none() {
+                    first_tool_at = Some(now);
+                }
+                last_tool_at = Some(now);
+            }
+
+            if let Some(tool_ts) = first_tool_at {
+                let streaming = self
+                    .tap
+                    .as_ref()
+                    .map(|handle| handle.is_streaming(false))
+                    .unwrap_or(false);
+                let all_expected_arrived = !expected_tool_ids.is_empty()
+                    && expected_tool_ids
+                        .iter()
+                        .all(|id| self.pending_tools.contains_key(id));
+                let quiet_settled = last_tool_at
+                    .map(|ts| ts.elapsed() >= Duration::from_millis(150))
+                    .unwrap_or(false);
+                let max_wait_reached = tool_ts.elapsed() >= Duration::from_millis(1500);
+                if (!streaming && (all_expected_arrived || quiet_settled)) || max_wait_reached {
+                    for id in emitted_tools {
+                        self.pending_tools.entry(id).or_default();
+                    }
+                    self.parked_since = Some(Instant::now());
+                    self.last_used = Instant::now();
+                    let _ = tx
+                        .send(CanonicalEvent::MessageEnd {
+                            stop_reason: StopReason::ToolUse,
+                            usage: last_usage,
+                        })
+                        .await;
+                    return Ok(());
+                }
+            }
+
+            for row in self.transcript.poll() {
+                self.buffered_rows.push_back(row);
+            }
+            while let Some(row) = self.buffered_rows.pop_front() {
+                match row {
+                    TranscriptRow::UserPromptSeen => {
+                        self.user_rows_seen += 1;
+                        self.busy = true;
+                    }
+                    TranscriptRow::AssistantMessage {
+                        id,
+                        model,
+                        content,
+                        usage,
+                    } => {
+                        if usage.input_tokens > 0 || usage.output_tokens > 0 {
+                            last_usage = usage.clone();
+                        }
+                        let streamed_by_tap = self
+                            .tap
+                            .as_ref()
+                            .map(|handle| handle.has_started(&id))
+                            .unwrap_or(false);
+                        if !streamed_by_tap && !id.is_empty() && model != "<synthetic>" {
+                            if let Some(ref mut tap) = self.tap {
+                                tap.mark_dropped(&id);
+                            }
+                            let _ = tx
+                                .send(CanonicalEvent::MessageStart {
+                                    id: id.clone(),
+                                    model: model.clone(),
+                                    usage: usage.clone(),
+                                })
+                                .await;
+                            for block in content {
+                                match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                                    "thinking" => {
+                                        if let Some(thinking) =
+                                            block.get("thinking").and_then(Value::as_str)
+                                        {
+                                            let _ = tx
+                                                .send(CanonicalEvent::ThinkingDelta {
+                                                    thinking: thinking.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                    "text" => {
+                                        if let Some(text) =
+                                            block.get("text").and_then(Value::as_str)
+                                        {
+                                            self.reply.text.update(text);
+                                            let _ = tx
+                                                .send(CanonicalEvent::TextDelta {
+                                                    text: text.to_string(),
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                    "tool_use" => {
+                                        let raw_name =
+                                            block.get("name").and_then(Value::as_str).unwrap_or("");
+                                        if !raw_name.starts_with(MCP_TOOL_PREFIX) {
+                                            continue;
+                                        }
+                                        let tool_id = block
+                                            .get("id")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("")
+                                            .to_string();
+                                        let name = normalize_tool_name(raw_name);
+                                        let input = block
+                                            .get("input")
+                                            .cloned()
+                                            .unwrap_or_else(|| json!({}));
+                                        if !emitted_tools.contains(&tool_id) {
+                                            emitted_tools.insert(tool_id.clone());
+                                            expected_tool_ids.insert(tool_id.clone());
+                                            self.reply.tool(&tool_id, &name, &input);
+                                            let _ = tx
+                                                .send(CanonicalEvent::ToolUseComplete {
+                                                    id: tool_id,
+                                                    name,
+                                                    input,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    TranscriptRow::ApiError { status, message } => {
+                        self.busy = false;
+                        self.last_used = Instant::now();
+                        let _ = tx.send(CanonicalEvent::Error { status, message }).await;
+                        return Ok(());
+                    }
+                    TranscriptRow::TurnDone => {
+                        if let Some(ref mut tap) = self.tap {
+                            let settle_until = Instant::now() + Duration::from_millis(600);
+                            while tap.is_streaming(false) && Instant::now() < settle_until {
+                                let remaining =
+                                    settle_until.saturating_duration_since(Instant::now());
+                                match tokio::time::timeout(remaining, tap.recv_next()).await {
+                                    Ok(Some(events)) => {
+                                        for ev in events {
+                                            if let CanonicalEvent::UsageUpdate(usage) = &ev {
+                                                last_usage = usage.clone();
+                                            }
+                                            self.reply.record(&ev);
+                                            let _ = tx.send(ev).await;
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            for ev in tap.drain_events() {
+                                self.reply.record(&ev);
+                                let _ = tx.send(ev).await;
+                            }
+                        }
+                        self.busy = false;
+                        self.last_used = Instant::now();
+                        let _ = tx
+                            .send(CanonicalEvent::MessageEnd {
+                                stop_reason: StopReason::EndTurn,
+                                usage: last_usage,
+                            })
+                            .await;
+                        return Ok(());
+                    }
+                }
+            }
+
+            if let Some(reason) = self.exited.lock().ok().and_then(|guard| guard.clone()) {
+                let _ = tx
+                    .send(CanonicalEvent::Error {
+                        status: 502,
+                        message: format!("Claude Code exited mid-turn ({reason})"),
+                    })
+                    .await;
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let _ = tx
+                    .send(CanonicalEvent::Error {
+                        status: 504,
+                        message: "Claude Code turn timed out".to_string(),
+                    })
+                    .await;
+                return Ok(());
+            }
+
+            tokio::select! {
+                events = async { self.tap.as_mut().unwrap().recv_next().await }, if self.tap.is_some() => {
+                    tap_events = events.unwrap_or_default();
+                }
+                _ = self.exit_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(35)) => {}
+            }
+        }
+    }
+}
+
+impl Drop for ClaudeSession {
+    fn drop(&mut self) {
+        self.mcp_task.abort();
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(mut proc_child) = guard.take()
+        {
+            std::thread::spawn(move || {
+                terminate_process_group(&mut proc_child, Duration::from_secs(3));
+            });
+        }
+    }
+}
+
+async fn run_mcp_socket_server(listener: UnixListener, tx: mpsc::UnboundedSender<PendingToolCall>) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            break;
+        };
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let (reader, mut writer) = stream.into_split();
+            let mut buf_reader = BufReader::new(reader);
+            let mut line = String::new();
+            if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                return;
+            }
+            let Ok(req) = serde_json::from_str::<McpCallbackRequest>(line.trim()) else {
+                return;
+            };
+            let (resp_tx, resp_rx) = oneshot::channel();
+            if tx
+                .send(PendingToolCall {
+                    call_id: req.tool_call_id,
+                    name: req.name,
+                    arguments: req.arguments,
+                    responder: resp_tx,
+                })
+                .is_err()
+            {
+                return;
+            }
+            let response = match resp_rx.await {
+                Ok(res) => res,
+                Err(_) => McpCallbackResponse {
+                    content: json!([{"type": "text", "text": "tool execution canceled"}]),
+                    is_error: true,
+                    tools: Vec::new(),
+                },
+            };
+            if let Ok(mut encoded) = serde_json::to_string(&response) {
+                encoded.push('\n');
+                if let Err(err) = writer.write_all(encoded.as_bytes()).await {
+                    warn!("failed to write mcp callback response: {err}");
+                }
+            }
+        });
+    }
+}
+
+fn build_claude_env(cfg: &ClaudeCodeConfig, extra: &[(String, String)]) -> Vec<(String, String)> {
+    let blocked: HashSet<&str> = [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "CLAUDECODE",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CLAUDE_CODE_CHILD_SESSION",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ATTENDED",
+        "CLAUDE_CODE_EXECPATH",
+        "CLAUDE_CODE_SSE_PORT",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_PROMPT_CACHE_TTL",
+        "CLAUDE_CODE_EXTRA_BODY",
+        "CLAUDE_PID",
+        "CLAUDE_EFFORT",
+        "ANTHROPIC_BETAS",
+        "TERM",
+        "COLUMNS",
+        "LINES",
+    ]
+    .into_iter()
+    .collect();
+
+    let extra_keys: HashSet<String> = extra.iter().map(|(k, _)| k.to_ascii_uppercase()).collect();
+    let mut out = Vec::new();
+
+    for (key, val) in std::env::vars() {
+        if blocked.contains(key.as_str())
+            || key.starts_with("CLAUDE_CODE_MESSAGING_")
+            || extra_keys.contains(&key.to_ascii_uppercase())
+        {
+            continue;
+        }
+        if cfg.config_dir.is_some()
+            && (key == "CLAUDE_CONFIG_DIR" || key == "CLAUDE_SECURESTORAGE_CONFIG_DIR")
+        {
+            continue;
+        }
+        out.push((key, val));
+    }
+
+    if let Some(ref dir) = cfg.config_dir {
+        out.push((
+            "CLAUDE_CONFIG_DIR".to_string(),
+            dir.to_string_lossy().into_owned(),
+        ));
+    }
+    if let Some(ref token) = cfg.oauth_token
+        && !token.trim().is_empty()
+    {
+        out.push(("CLAUDE_CODE_OAUTH_TOKEN".to_string(), token.clone()));
+    }
+    out.push((
+        "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS".to_string(),
+        "1".to_string(),
+    ));
+    out.push(("CLAUDE_CODE_PROMPT_CACHE_TTL".to_string(), "1h".to_string()));
+    out.push(("TERM".to_string(), "xterm-256color".to_string()));
+    for (key, val) in extra {
+        out.push((key.clone(), val.clone()));
+    }
+    out
+}
+
+fn resolve_claude_config_dir(cfg: &ClaudeCodeConfig) -> PathBuf {
+    if let Some(ref dir) = cfg.config_dir {
+        return dir.clone();
+    }
+    if let Ok(env_dir) = std::env::var("CLAUDE_CONFIG_DIR")
+        && !env_dir.trim().is_empty()
+    {
+        return PathBuf::from(env_dir);
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    PathBuf::from(home).join(".claude")
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn strip_ansi(input: &str) -> String {
+    static ANSI_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ANSI_RE.get_or_init(|| {
+        Regex::new(
+            r"\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[P^_][^\x1b]*\x1b\\|\x1b.",
+        )
+        .unwrap()
+    });
+    re.replace_all(input, " ").into_owned()
+}
+
+fn last_match_start(re: &Regex, text: &str) -> isize {
+    re.find_iter(text)
+        .last()
+        .map(|matched| matched.start() as isize)
+        .unwrap_or(-1)
+}
+
+fn clean_paste(text: String) -> String {
+    let needs_clean = text
+        .bytes()
+        .any(|b| b == b'\r' || b == 0x7f || (b < 0x20 && b != b'\n' && b != b'\t'));
+    if !needs_clean {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(ch),
+            c if (c as u32) < 0x20 || c == '\x7f' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn pasteable_text(text: String, busy: bool) -> String {
+    let cleaned = clean_paste(text);
+    let trimmed = cleaned.trim_start_matches([' ', '\t', '\n']);
+    if let Some(first) = trimmed.chars().next()
+        && matches!(first, '/' | '!' | '#' | '&')
+    {
+        if busy {
+            return format!("{USER_MARK}{trimmed}");
+        }
+        return format!("\n{trimmed}");
+    }
+    cleaned
+}
+
+pub fn cleanup_stale_temp_dirs(max_age: Duration) {
+    let tmp = std::env::temp_dir();
+    let Ok(entries) = fs::read_dir(&tmp) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("potatocat-run-") && !name_str.starts_with(PROXY_CA_DIR_PREFIX) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        if let Ok(modified) = meta.modified()
+            && now.duration_since(modified).unwrap_or_default() > max_age
+        {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{Backend, claude_code::ClaudeCodeBackend};
+    use crate::config::StoreConfig;
+    use crate::protocol::{anthropic, responses};
+    use crate::store::DiskResponseStore;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn pasteable_escapes_leading_command_chars() {
+        assert_eq!(pasteable_text("/help".to_string(), false), "\n/help");
+        assert_eq!(
+            pasteable_text("!ls".to_string(), true),
+            "[user message]\n!ls"
+        );
+        assert_eq!(
+            pasteable_text("hello\x1b[201~world".to_string(), false),
+            "hello[201~world"
+        );
+    }
+
+    fn fake_config(tmp: &tempfile::TempDir) -> ClaudeCodeConfig {
+        let cfg_dir = tmp.path().join("claude-cfg");
+        fs::create_dir_all(cfg_dir.join("projects/fake")).unwrap();
+
+        let script_path = tmp.path().join("fake-claude.py");
+        let script = r#"#!/usr/bin/env python3
+import json, os, socket, sys, termios, tty
+
+sid = ""
+for idx, arg in enumerate(sys.argv):
+    if arg == "--session-id" and idx + 1 < len(sys.argv):
+        sid = sys.argv[idx + 1]
+
+cfg = os.environ.get("CLAUDE_CONFIG_DIR", "")
+transcript = os.path.join(cfg, "projects", "fake", sid + ".jsonl")
+
+tools = json.loads(sys.argv[sys.argv.index("--mcp-config") + 1])["mcpServers"].get("tools")
+if tools:
+    _, sock_path, tools_path, listed = tools["args"]
+    with open(tools_path) as src:
+        calls = [{"type":"tool_use", "id":f"call_{i}", "name":"mcp__tools__"+t["name"], "input":{}}
+                 for i,t in enumerate(json.load(src))]
+    open(listed, "w").close()
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+try:
+    sys.stdout.write("\x1b[6n")
+    sys.stdout.write("Claude Code Ready\r\n❯\u00a0")
+    sys.stdout.flush()
+    turn = 0
+    buf = ""
+    while True:
+        ch = os.read(fd, 4096)
+        if not ch:
+            break
+        buf += ch.decode("utf-8", errors="ignore")
+        if "\x1b[200~" in buf and "\x1b[201~" in buf:
+            start = buf.index("\x1b[200~") + 6
+            end = buf.index("\x1b[201~", start)
+            pasted = buf[start:end]
+            sys.stdout.write(pasted)
+            sys.stdout.flush()
+            rest = buf[end + 6:]
+            if "\r" in rest:
+                turn += 1
+                buf = rest.split("\r", 1)[1]
+                with open(transcript, "a") as out:
+                    out.write(json.dumps({"type": "user", "message": {"role": "user", "content": pasted}}) + "\n")
+                    if tools and turn == 1:
+                        out.write(json.dumps({"type":"assistant", "message":{
+                            "id":"calls", "model":"claude-test", "content":calls}}) + "\n")
+                        out.flush()
+                        # A serial MCP host does not start the next call until it gets the prior result.
+                        for call in calls:
+                            with socket.socket(socket.AF_UNIX) as sock:
+                                sock.connect(sock_path)
+                                req = {"tool_call_id":call["id"], "name":call["name"], "arguments":call["input"]}
+                                sock.sendall((json.dumps(req) + "\n").encode())
+                                with sock.makefile() as stream, open(os.path.join(cfg,"results"),"a") as log:
+                                    log.write(stream.readline())
+                    out.write(json.dumps({
+                        "type": "assistant",
+                        "message": {
+                            "id": f"msg_turn_{turn}",
+                            "model": "claude-opus-4-6",
+                            "content": [{"type": "text", "text": f"reply-{turn}:{pasted.strip()}"}],
+                            "usage": {"input_tokens": 12, "output_tokens": 6}
+                        }
+                    }) + "\n")
+                    out.write(json.dumps({"type": "system", "subtype": "turn_duration", "durationMs": 50}) + "\n")
+                    out.flush()
+                sys.stdout.write("\r\n❯\u00a0")
+                sys.stdout.flush()
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#;
+        fs::write(&script_path, script).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        ClaudeCodeConfig {
+            binary: script_path,
+            config_dir: Some(cfg_dir),
+            workdir: Some(tmp.path().to_path_buf()),
+            max_concurrent: 1,
+            ready_timeout_secs: 10,
+            turn_timeout_secs: 5,
+            enable_tap: false,
+            auto_discover_models: false,
+            ..Default::default()
+        }
+    }
+
+    fn mock_store(tmp: &tempfile::TempDir) -> Arc<DiskResponseStore> {
+        Arc::new(
+            DiskResponseStore::new(&StoreConfig {
+                state_dir: tmp.path().to_owned(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn cancelling_during_ready_releases_slot_for_a_new_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = ClaudeCodeBackend::init(fake_config(&tmp), tmp.path());
+        let (req, _) = responses::parse_request_value(
+            json!({"model":"claude-test", "input":"ping"}),
+            "key".into(),
+            None,
+            &mock_store(&tmp),
+        )
+        .unwrap();
+        let mut starting = backend.invoke(req);
+        assert!(futures_util::poll!(&mut starting).is_pending());
+        assert_eq!(backend.slots.available_permits(), 0);
+        drop(starting);
+        assert_eq!(backend.slots.available_permits(), 1);
+
+        let session = backend
+            .spawn_ephemeral_session("claude-test")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(backend.slots.available_permits(), 0);
+        let dir = session.run_dir.path().to_owned();
+        drop(session);
+        assert!(!dir.exists());
+        assert_eq!(backend.slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn dropping_a_live_turn_releases_the_slot_without_reusing_the_pty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = ClaudeCodeBackend::init(fake_config(&tmp), tmp.path());
+        let (req, _) = responses::parse_request_value(
+            json!({"model":"claude-test","input":"start"}),
+            "key".into(),
+            Some("session".into()),
+            &mock_store(&tmp),
+        )
+        .unwrap();
+        let events = backend.invoke(req).await.unwrap();
+        assert!(
+            backend
+                .spawn_ephemeral_session("claude-test")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        drop(events);
+        let _slot = tokio::time::timeout(Duration::from_secs(2), backend.slots.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(backend.idle.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn parked_session_is_scoped_and_delivers_serial_results_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = fake_config(&tmp);
+        let results = cfg.config_dir.as_ref().unwrap().join("results");
+        let backend = ClaudeCodeBackend::init(cfg, tmp.path());
+        let store = mock_store(&tmp);
+        let tools = json!([{"name":"first"}, {"name":"second"}]);
+        let (req, ctx) = responses::parse_request_value(
+            json!({"model":"claude-test", "input":"start", "tools":tools}),
+            "caller".into(),
+            None,
+            &store,
+        )
+        .unwrap();
+        let events = backend.invoke(req).await.unwrap();
+        let res = responses::render_json(ctx, store.clone(), events)
+            .await
+            .unwrap();
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 8192).await.unwrap())
+                .unwrap();
+        let calls = body["output"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        let (resume, ctx) = responses::parse_request_value(
+            json!({
+                "model":"claude-test","previous_response_id":body["id"], "tools":tools,
+                "input":[
+                    {"type":"function_call_output", "call_id":calls[0]["call_id"], "output":"one"},
+                    {"type":"function_call_output", "call_id":calls[1]["call_id"], "output":[
+                        {"type":"input_text","text":"before"},
+                        {"type":"input_image","image_url":"data:image/png;base64,YWJj"},
+                        {"type":"input_text","text":"after"}
+                    ]}
+                ]
+            }),
+            "caller".into(),
+            None,
+            &store,
+        )
+        .unwrap();
+
+        for (scope, model) in [("other", "claude-test"), ("caller", "claude-other")] {
+            let mut other = resume.clone();
+            other.model = model.into();
+            other.caller_scope = scope.into();
+            assert!(matches!(
+                backend.invoke(other).await,
+                Err(GatewayError::Busy(_))
+            ));
+        }
+        let events = backend.invoke(resume).await.unwrap();
+        let res = responses::render_json(ctx, store, events).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(body["output"].as_array().unwrap().len(), 1);
+        assert_eq!(body["output"][0]["type"], "message");
+        let replies: Vec<Value> = fs::read_to_string(results)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["content"], json!([{"type":"text","text":"one"}]));
+        assert_eq!(
+            replies[1]["content"],
+            json!([
+                {"type":"text","text":"before"},
+                {"type":"image","mimeType":"image/png","data":"YWJj"},
+                {"type":"text","text":"after"}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_tool_result_keeps_image_position_in_replayed_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = ClaudeCodeBackend::init(fake_config(&tmp), tmp.path());
+        let req = anthropic::parse_request_value(json!({
+            "model":"claude-test",
+            "messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"abc","content":[
+                {"type":"text","text":"before"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"YWJj"}},
+                {"type":"text","text":"after"}
+            ]}]}]
+        }), "caller".into(), None).unwrap();
+        let (sess, _) = backend.acquire_session(&req, &req.model).await.unwrap();
+        let pieces = sess.build_prompt_pieces(req.messages).unwrap();
+        assert_eq!(pieces.len(), 3);
+        assert!(pieces[0].text.as_ref().unwrap().contains("before"));
+        assert_eq!(
+            fs::read(pieces[1].image_path.as_ref().unwrap()).unwrap(),
+            b"abc"
+        );
+        assert_eq!(pieces[2].text.as_ref().unwrap().trim(), "after");
+    }
+
+    #[tokio::test]
+    async fn fake_claude_pty_session_two_turns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backend = ClaudeCodeBackend::init(fake_config(&tmp), tmp.path());
+        let mut sess = backend
+            .spawn_ephemeral_session("claude-opus-4-6")
+            .await
+            .unwrap()
+            .unwrap();
+
+        let msgs1 = vec![Message {
+            role: Role::User,
+            content: vec![ContentBlock::Text {
+                text: "ping-one".to_string(),
+            }],
+        }];
+        let (tx1, mut rx1) = mpsc::channel(32);
+        sess.run_turn(msgs1.clone(), Vec::new(), tx1).await.unwrap();
+        let mut text1 = String::new();
+        while let Some(ev) = rx1.recv().await {
+            if let CanonicalEvent::TextDelta { text } = ev {
+                text1.push_str(&text);
+            }
+        }
+        assert_eq!(text1, "reply-1:ping-one");
+
+        let msgs2 = vec![
+            msgs1[0].clone(),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: text1 }],
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::Text {
+                    text: "ping-two".to_string(),
+                }],
+            },
+        ];
+        assert!(sess.matches_history(&msgs2));
+        assert!(!sess.matches_history(&msgs1));
+        for idx in [0, 1] {
+            let mut edited = msgs2.clone();
+            edited[idx].content = vec![ContentBlock::Text {
+                text: "edited".into(),
+            }];
+            assert!(!sess.matches_history(&edited));
+        }
+        let (tx2, mut rx2) = mpsc::channel(32);
+        sess.run_turn(msgs2, Vec::new(), tx2).await.unwrap();
+        let mut text2 = String::new();
+        while let Some(ev) = rx2.recv().await {
+            if let CanonicalEvent::TextDelta { text } = ev {
+                text2.push_str(&text);
+            }
+        }
+        assert_eq!(text2, "reply-2:ping-two");
+    }
+}
