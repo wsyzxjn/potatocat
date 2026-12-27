@@ -8,9 +8,12 @@ use futures_util::StreamExt;
 use serde_json::{Value, json};
 use tracing::warn;
 
-use crate::backend::EventStream;
+use crate::backend::{BackendRegistry, EventStream};
 use crate::error::GatewayError;
+use crate::ir::StopReason;
 use crate::ir::{CanonicalEvent, CanonicalRequest, ContentBlock, Message, Role, ToolDef, Usage};
+use crate::metrics;
+use crate::store::Head;
 use crate::store::{DiskResponseStore, StoredResponse, unix_now};
 
 const MAX_CHAIN_DEPTH: usize = 4096;
@@ -25,6 +28,10 @@ pub struct ResponsesContext {
     pub delta_messages: Vec<Message>,
     pub should_store: bool,
     pub caller_scope: String,
+    pub head: Head,
+    pub tools: Option<Vec<ToolDef>>,
+    pub warmup: bool,
+    fast: bool,
 }
 
 pub fn parse_request_value(
@@ -32,6 +39,16 @@ pub fn parse_request_value(
     caller_scope: String,
     session_hint: Option<String>,
     store: &DiskResponseStore,
+) -> Result<(CanonicalRequest, ResponsesContext), GatewayError> {
+    parse_inner(root, caller_scope, session_hint, store, false)
+}
+
+fn parse_inner(
+    root: Value,
+    caller_scope: String,
+    session_hint: Option<String>,
+    store: &DiskResponseStore,
+    live: bool,
 ) -> Result<(CanonicalRequest, ResponsesContext), GatewayError> {
     let Value::Object(mut obj) = root else {
         return Err(GatewayError::BadRequest("expected JSON object".to_string()));
@@ -46,10 +63,7 @@ pub fn parse_request_value(
         .to_string();
 
     let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let max_tokens = obj
-        .get("max_output_tokens")
-        .and_then(Value::as_u64)
-        .map(|val| val as u32);
+    let (options, max_tokens) = super::options::parse(&obj, super::Protocol::Responses)?;
 
     let effort = obj
         .get("reasoning")
@@ -74,6 +88,15 @@ pub fn parse_request_value(
         .filter(|val| !val.is_empty())
         .map(ToOwned::to_owned);
 
+    if prev_id.is_some()
+        && let Some(n) = obj.get("potatocat_saved_bytes").and_then(Value::as_u64)
+    {
+        metrics::SAVED_INPUT_BYTES.add(n.min(store.max_history_bytes));
+    }
+    let supplied_tools = obj.contains_key("tools");
+    let mut reuse_tools = !supplied_tools
+        && prev_id.is_some()
+        && obj.get("potatocat_reuse_tools") == Some(&Value::Bool(true));
     let mut tools = Vec::new();
     if let Some(Value::Array(raw_tools)) = obj.remove("tools") {
         for mut item in raw_tools {
@@ -117,37 +140,58 @@ pub fn parse_request_value(
     drop(obj);
     let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
     // Without an affinity header or explicit cache key, follow the root of the chain.
-    let mut root_id = response_id.clone();
-    let mut replied = false;
-    let mut chain_chunks: Vec<(Vec<String>, Vec<Message>)> = Vec::new();
-    if let Some(ref start_id) = prev_id {
-        let mut visited = HashSet::new();
-        let mut cursor = Some(start_id.clone());
-        while let Some(node_id) = cursor {
-            if chain_chunks.len() >= MAX_CHAIN_DEPTH || !visited.insert(node_id.clone()) {
-                return Err(GatewayError::BadRequest(
-                    "previous_response_id chain exceeded depth or contains a cycle".to_string(),
-                ));
-            }
-            let stored = store.get(&caller_scope, &node_id)?.ok_or_else(|| {
-                GatewayError::PreviousResponseNotFound(format!(
-                    "Previous response with id '{node_id}' not found."
-                ))
-            })?;
-            if instructions.is_none() && stored.instructions.is_some() {
-                instructions = stored.instructions;
-            }
-            root_id = node_id;
-            replied |= stored
-                .messages
-                .iter()
-                .any(|m| matches!(m.role, Role::Assistant | Role::Tool));
-            let next_parent = stored.parent_id;
-            chain_chunks.push((stored.system, stored.messages));
-            cursor = next_parent;
-        }
+    let hot = if live {
+        prev_id
+            .as_deref()
+            .and_then(|id| store.head(&caller_scope, id))
+    } else {
+        None
+    };
+    let fast = hot.is_some();
+    let mut head = hot.unwrap_or_else(|| Head {
+        root_id: response_id.clone(),
+        instructions: None,
+        depth: 0,
+        oldest: unix_now(),
+    });
+    if head.depth >= MAX_CHAIN_DEPTH {
+        return Err(GatewayError::BadRequest("response chain too deep".into()));
     }
-
+    let mut replied = fast;
+    let mut chain_chunks = Vec::new();
+    if fast {
+        if instructions.is_none() {
+            instructions = head.instructions.clone();
+        }
+    } else if let Some(parent) = prev_id.as_deref() {
+        chain_chunks = load_history(store, &caller_scope, parent)?;
+        head.depth = chain_chunks.len();
+        if let Some(first) = chain_chunks.first() {
+            head.root_id = first.id.clone();
+            head.oldest = first.created_at;
+        }
+        if let Some(last) = chain_chunks.last() {
+            if instructions.is_none() {
+                instructions = last.instructions.clone();
+            }
+            reuse_tools |= last.warmup && !supplied_tools;
+        }
+        if reuse_tools {
+            tools = inherited_tools(&mut chain_chunks);
+        }
+        replied = chain_chunks.iter().any(|r| {
+            r.messages
+                .iter()
+                .any(|m| matches!(m.role, Role::Assistant | Role::Tool))
+        });
+    }
+    let changed_instructions = fast && instructions != head.instructions;
+    head.depth += 1;
+    head.instructions = instructions.clone();
+    let stored_tools = (!reuse_tools && should_store).then(|| tools.clone());
+    if !fast || !reuse_tools {
+        options.apply_tools(&mut tools)?;
+    }
     let mut fresh_system = Vec::new();
     let mut fresh_messages = Vec::new();
     append_items_to_messages(
@@ -174,15 +218,19 @@ pub fn parse_request_value(
         system.push(instr.clone());
     }
     let mut messages: Vec<Message> = Vec::new();
-    for (node_system, node_messages) in chain_chunks.into_iter().rev() {
-        system.extend(node_system);
-        extend_messages(&mut messages, node_messages);
+    for node in chain_chunks {
+        system.extend(node.system);
+        extend_messages(&mut messages, node.messages);
     }
     system.extend(fresh_system);
     extend_messages(&mut messages, fresh_messages);
 
     let ctx = ResponsesContext {
-        response_id,
+        response_id: response_id.clone(),
+        head: head.clone(),
+        tools: stored_tools,
+        warmup: false,
+        fast,
         parent_id: prev_id,
         model: model.clone(),
         instructions,
@@ -200,11 +248,116 @@ pub fn parse_request_value(
         tools,
         effort,
         max_tokens,
-        session_key: affinity.or(Some(root_id)),
+        session_key: affinity.or(Some(head.root_id)),
+        options,
+        response_id: should_store.then_some(response_id),
+        reuse_tools,
         caller_scope,
     };
 
+    if changed_instructions {
+        return hydrate(canonical, ctx, store);
+    }
     Ok((canonical, ctx))
+}
+
+fn inherited_tools(chain: &mut [StoredResponse]) -> Vec<ToolDef> {
+    chain
+        .iter_mut()
+        .rev()
+        .find_map(|r| r.tools.take())
+        .unwrap_or_default()
+}
+
+fn load_history(
+    store: &DiskResponseStore,
+    scope: &str,
+    parent: &str,
+) -> Result<Vec<StoredResponse>, GatewayError> {
+    let start = std::time::Instant::now();
+    let mut remaining = store.max_history_bytes;
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut cursor = Some(parent.to_owned());
+    while let Some(id) = cursor {
+        if chain.len() + 1 >= MAX_CHAIN_DEPTH || !visited.insert(id.clone()) {
+            return Err(GatewayError::BadRequest(
+                "previous_response_id chain exceeded depth or contains a cycle".into(),
+            ));
+        }
+        let mut record = store
+            .read_node(scope, &id, &mut remaining)?
+            .ok_or_else(|| {
+                GatewayError::PreviousResponseNotFound(format!(
+                    "Previous response with id '{id}' not found."
+                ))
+            })?;
+        if let Some(output) = record.response.get("output").and_then(Value::as_array) {
+            append_items_to_messages(output, &mut record.system, &mut record.messages, true);
+        }
+        record.response = Value::Null;
+        cursor = record.parent_id.take();
+        chain.push(record);
+    }
+    metrics::HISTORY_LOADS.inc();
+    metrics::HISTORY_BYTES.add(store.max_history_bytes - remaining);
+    metrics::HISTORY_US.elapsed(start);
+    chain.reverse();
+    Ok(chain)
+}
+
+fn hydrate(
+    mut req: CanonicalRequest,
+    mut ctx: ResponsesContext,
+    store: &DiskResponseStore,
+) -> Result<(CanonicalRequest, ResponsesContext), GatewayError> {
+    let mut chain = load_history(store, &ctx.caller_scope, ctx.parent_id.as_deref().unwrap())?;
+    if req.reuse_tools {
+        req.tools = inherited_tools(&mut chain);
+        req.options.apply_tools(&mut req.tools)?;
+    }
+    let mut history = Vec::new();
+    for node in chain {
+        req.system.extend(node.system);
+        extend_messages(&mut history, node.messages);
+    }
+    extend_messages(&mut history, req.messages);
+    req.messages = history;
+    ctx.fast = false;
+    Ok((req, ctx))
+}
+
+/// Parsing and cold rehydration share the same admission budget as body decoding.
+pub async fn prepare(
+    root: Value,
+    scope: String,
+    hint: Option<String>,
+    store: Arc<DiskResponseStore>,
+    backends: &BackendRegistry,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(EventStream, ResponsesContext, bool), GatewayError> {
+    let disk = store.clone();
+    let (mut req, mut ctx) =
+        tokio::task::spawn_blocking(move || parse_inner(root, scope, hint, &disk, true))
+            .await
+            .map_err(|e| GatewayError::Internal(e.to_string()))??;
+    let backend = backends.resolve(&req.model)?;
+    let stream = req.stream;
+    if ctx.fast {
+        if let Some(events) = backend
+            .try_delta(ctx.parent_id.as_deref().unwrap(), &mut req)
+            .await?
+        {
+            metrics::DELTA_HITS.inc();
+            return Ok((events, ctx, stream));
+        }
+        (req, ctx) = tokio::task::spawn_blocking(move || hydrate(req, ctx, &store))
+            .await
+            .map_err(|e| GatewayError::Internal(e.to_string()))??;
+    }
+    drop(permit);
+    let events = backend.invoke(req).await?;
+    Ok((events, ctx, stream))
 }
 
 fn extend_messages(target: &mut Vec<Message>, incoming: Vec<Message>) {
@@ -372,6 +525,7 @@ pub struct ResponsesFrameEmitter {
     tool_items: HashMap<String, (usize, String, String, String, bool)>,
     completed_output: Vec<Value>,
     usage: Usage,
+    incomplete: bool,
 }
 
 impl ResponsesFrameEmitter {
@@ -389,6 +543,7 @@ impl ResponsesFrameEmitter {
             tool_items: HashMap::new(),
             completed_output: Vec::new(),
             usage: Usage::default(),
+            incomplete: false,
         }
     }
 
@@ -474,7 +629,7 @@ impl ResponsesFrameEmitter {
             let item = json!({
                 "id": item_id,
                 "type": "message",
-                "status": "completed",
+                "status": if self.incomplete {"incomplete"} else {"completed"},
                 "role": "assistant",
                 "content": [{"type": "output_text", "text": buf, "annotations": []}]
             });
@@ -718,7 +873,8 @@ impl ResponsesFrameEmitter {
                 ));
             }
             CanonicalEvent::UsageUpdate(usage) => self.usage = usage,
-            CanonicalEvent::MessageEnd { usage, .. } => {
+            CanonicalEvent::MessageEnd { usage, stop_reason } => {
+                self.incomplete = stop_reason == StopReason::MaxTokens;
                 if usage.output_tokens > 0 || usage.input_tokens > 0 {
                     self.usage = usage;
                 }
@@ -732,89 +888,110 @@ impl ResponsesFrameEmitter {
                     json!({"type": "response.failed", "sequence_number": seq, "response": resp}),
                 ));
             }
-            CanonicalEvent::ThinkingSignature { .. } => {}
+            CanonicalEvent::ThinkingSignature { .. } | CanonicalEvent::StopSequence(_) => {}
         }
         out
     }
 
-    fn take_store_record(&mut self) -> Option<StoredResponse> {
-        if !self.ctx.should_store {
-            self.ctx.delta_system.clear();
-            self.ctx.delta_messages.clear();
-            return None;
+    fn complete(&mut self) -> (Vec<(&'static str, Value)>, Value) {
+        let mut out = Vec::new();
+        self.close_reasoning(&mut out);
+        self.close_message(&mut out);
+        let status = if self.incomplete {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        let mut completed = self.base_response(status, &self.completed_output);
+        if self.incomplete {
+            completed["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            if let Some(item) = completed["output"]
+                .as_array_mut()
+                .and_then(|items| items.last_mut())
+                && item["type"] == "message"
+            {
+                item["status"] = json!("incomplete");
+            }
         }
-        let mut delta_system = std::mem::take(&mut self.ctx.delta_system);
-        let mut delta_messages = std::mem::take(&mut self.ctx.delta_messages);
-        append_items_to_messages(
-            &self.completed_output,
-            &mut delta_system,
-            &mut delta_messages,
-            true,
-        );
-        Some(StoredResponse {
+        completed["previous_response_id"] = json!(self.ctx.parent_id);
+        (out, completed)
+    }
+
+    fn persist(&mut self, response: Value) -> Result<Value, GatewayError> {
+        if !self.ctx.should_store {
+            return Ok(response);
+        }
+        let record = StoredResponse {
             id: self.ctx.response_id.clone(),
             parent_id: self.ctx.parent_id.take(),
             model: self.actual_model.clone(),
             created_at: self.created_at,
             instructions: self.ctx.instructions.take(),
-            system: delta_system,
-            messages: delta_messages,
-        })
-    }
-
-    fn build_completed(
-        &mut self,
-        mut out: Vec<(&'static str, Value)>,
-    ) -> (Vec<(&'static str, Value)>, Value) {
-        let completed = self.base_response("completed", &self.completed_output);
-        let seq = self.next_seq();
-        out.push((
-            "response.completed",
-            json!({
-                "type": "response.completed",
-                "sequence_number": seq,
-                "response": completed
-            }),
-        ));
-        (out, completed)
+            system: std::mem::take(&mut self.ctx.delta_system),
+            messages: std::mem::take(&mut self.ctx.delta_messages),
+            tools: self.ctx.tools.take(),
+            response,
+            warmup: self.ctx.warmup,
+        };
+        if let Err(err) = self.store.put(&self.ctx.caller_scope, &record) {
+            metrics::STORE_FAILURES.inc();
+            warn!("failed to persist {}: {err}", record.id);
+            return Err(GatewayError::Internal("failed to persist response".into()));
+        }
+        if !record.warmup {
+            self.store
+                .remember(&self.ctx.caller_scope, &record.id, self.ctx.head.clone());
+        }
+        Ok(record.response)
     }
 
     #[cfg(test)]
     pub fn finish(&mut self) -> (Vec<(&'static str, Value)>, Value) {
-        let mut out = Vec::new();
-        self.close_reasoning(&mut out);
-        self.close_message(&mut out);
-
-        if let Some(record) = self.take_store_record()
-            && let Err(err) = self.store.put(&self.ctx.caller_scope, &record)
-        {
-            warn!("failed to persist response {}: {err}", self.ctx.response_id);
-        }
-
-        self.build_completed(out)
+        let (out, final_response) = self.complete();
+        (out, self.persist(final_response).unwrap())
     }
 
-    pub async fn finish_async(&mut self) -> (Vec<(&'static str, Value)>, Value) {
-        let mut out = Vec::new();
-        self.close_reasoning(&mut out);
-        self.close_message(&mut out);
+    async fn finish_result(
+        mut self,
+    ) -> Result<(Vec<(&'static str, Value)>, Value, u64), GatewayError> {
+        let (out, response) = self.complete();
+        let seq = self.next_seq();
+        let response = if self.ctx.should_store {
+            tokio::task::spawn_blocking(move || self.persist(response))
+                .await
+                .map_err(|e| GatewayError::Internal(e.to_string()))??
+        } else {
+            response
+        };
+        Ok((out, response, seq))
+    }
 
-        if let Some(record) = self.take_store_record() {
-            let store = self.store.clone();
-            let scope = self.ctx.caller_scope.clone();
-            let response_id = self.ctx.response_id.clone();
-            match tokio::task::spawn_blocking(move || store.put(&scope, &record)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    warn!("failed to persist response {response_id}: {err}");
-                }
-                Err(err) => {
-                    warn!("persist task failed for {response_id}: {err}");
-                }
+    pub async fn finish_async(self) -> Vec<(&'static str, Value)> {
+        let failed = self.base_response("failed", &[]);
+        let seq = self.seq;
+        let result = self.finish_result().await;
+        match result {
+            Ok((mut out, resp, seq)) => {
+                let name = if resp["status"] == "incomplete" {
+                    "response.incomplete"
+                } else {
+                    "response.completed"
+                };
+                let mut payload = json!({"type":name,"sequence_number":seq});
+                payload["response"] = resp;
+                out.push((name, payload));
+                out
+            }
+            Err(_) => {
+                let mut failed = failed;
+                failed["error"] =
+                    json!({"code":"server_error","message":"failed to persist response"});
+                vec![(
+                    "response.failed",
+                    json!({"type":"response.failed","sequence_number":seq,"response":failed}),
+                )]
             }
         }
-
-        self.build_completed(out)
     }
 }
 
@@ -852,7 +1029,7 @@ pub fn render_stream(
                 return;
             }
         }
-        let (tail, _) = emitter.finish_async().await;
+        let tail = emitter.finish_async().await;
         for (name, payload) in tail {
             let _ = tx
                 .send(Ok(Event::default().event(name).data(payload.to_string())))
@@ -874,7 +1051,7 @@ pub async fn render_json(
         }
         let _ = emitter.push_event(ev);
     }
-    let (_, completed) = emitter.finish_async().await;
+    let (_, completed, _) = emitter.finish_result().await?;
     Ok(Json(completed).into_response())
 }
 
@@ -892,6 +1069,7 @@ mod tests {
                 response_ttl_hours: 24,
                 max_disk_mb: 64,
                 store_when_false: true,
+                ..Default::default()
             })
             .unwrap(),
         );
@@ -1022,6 +1200,7 @@ mod tests {
             response_ttl_hours: 24,
             max_disk_mb: 64,
             store_when_false: true,
+            ..Default::default()
         })
         .unwrap();
         let req_val = json!({
@@ -1055,5 +1234,94 @@ mod tests {
             ContentBlock::Image {media_type,data},
             ContentBlock::Text {text: after},
         ] if before == "screenshot taken" && media_type == "image/png" && data == "iVBORw0KGgo=" && after == "after"));
+    }
+
+    fn disk(path: &std::path::Path) -> Arc<DiskResponseStore> {
+        Arc::new(
+            DiskResponseStore::new(&StoreConfig {
+                state_dir: path.into(),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn failed_storage_is_never_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = disk(tmp.path());
+        let (_, ctx) = parse_request_value(
+            json!({"model":"claude-test","input":"hi"}),
+            "caller".into(),
+            None,
+            &store,
+        )
+        .unwrap();
+        // Replace the empty fixture directory with a file, even when tests run as root.
+        std::fs::remove_dir(store.root_dir()).unwrap();
+        std::fs::write(store.root_dir(), b"").unwrap();
+        let tail = ResponsesFrameEmitter::new(ctx.clone(), store.clone())
+            .finish_async()
+            .await;
+        assert_eq!(tail.len(), 1);
+        assert_eq!(tail[0].0, "response.failed");
+        assert_eq!(tail[0].1["response"]["status"], "failed");
+        assert!(store.head("caller", &ctx.response_id).is_none());
+        assert!(
+            render_json(ctx, store, Box::pin(futures_util::stream::empty()))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_is_retrievable_and_stops_at_history_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = disk(tmp.path());
+        let (_, ctx) = parse_request_value(
+            json!({"model":"claude-test","input":"hi"}),
+            "caller".into(),
+            None,
+            &store,
+        )
+        .unwrap();
+        let id = ctx.response_id.clone();
+        let mut emitter = ResponsesFrameEmitter::new(ctx, store.clone());
+        emitter.push_event(CanonicalEvent::TextDelta {
+            text: "partial".into(),
+        });
+        emitter.push_event(CanonicalEvent::MessageEnd {
+            stop_reason: StopReason::MaxTokens,
+            usage: Usage::default(),
+        });
+        let frames = emitter.finish_async().await;
+        assert_eq!(frames.last().unwrap().0, "response.incomplete");
+        let record = store.get("caller", &id).unwrap().unwrap();
+        assert_eq!(
+            record.response["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert_eq!(record.response["output"][0]["status"], "incomplete");
+        let mut bytes = store.max_history_bytes;
+        store.read_node("caller", &id, &mut bytes).unwrap();
+        let mut limited = (*store).clone();
+        limited.max_history_bytes = store.max_history_bytes - bytes;
+        let (_, ctx) = parse_request_value(
+            json!({"model":"claude-test","input":"hi","previous_response_id":id}),
+            "caller".into(),
+            None,
+            &limited,
+        )
+        .unwrap();
+        let child = ctx.response_id.clone();
+        ResponsesFrameEmitter::new(ctx, store.clone())
+            .finish_async()
+            .await;
+        assert!(matches!(
+            load_history(&limited, "caller", &child),
+            Err(GatewayError::PayloadTooLarge(_))
+        ));
+        assert!(store.delete("caller", &id).unwrap());
+        assert!(store.head("caller", &child).is_none());
     }
 }

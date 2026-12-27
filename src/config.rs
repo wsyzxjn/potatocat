@@ -21,6 +21,8 @@ pub struct ServerConfig {
     pub api_keys: Vec<String>,
     #[serde(default = "default_max_body_mb")]
     pub max_body_mb: usize,
+    #[serde(default = "default_max_concurrent")]
+    pub max_parsing: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,10 +35,28 @@ pub struct StoreConfig {
     pub max_disk_mb: u64,
     #[serde(default = "default_true")]
     pub store_when_false: bool,
+    #[serde(default = "default_max_body_mb")]
+    pub max_history_mb: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccountConfig {
+    pub name: String,
+    pub config_dir: PathBuf,
+    #[serde(default)]
+    pub oauth_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaudeCodeConfig {
+    #[serde(default)]
+    pub accounts: Vec<AccountConfig>,
+    #[serde(default = "default_min_available_mb")]
+    pub min_available_mb: u64,
+    #[serde(default)]
+    pub native_resume: bool,
+    #[serde(default)]
+    pub paste_delay_ms: u64,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default = "default_claude_binary")]
@@ -83,6 +103,7 @@ impl Default for ServerConfig {
             listen: default_listen(),
             api_keys: Vec::new(),
             max_body_mb: default_max_body_mb(),
+            max_parsing: default_max_concurrent(),
         }
     }
 }
@@ -94,6 +115,7 @@ impl Default for StoreConfig {
             response_ttl_hours: default_response_ttl_hours(),
             max_disk_mb: default_max_disk_mb(),
             store_when_false: true,
+            max_history_mb: default_max_body_mb(),
         }
     }
 }
@@ -102,6 +124,10 @@ impl Default for ClaudeCodeConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            accounts: Vec::new(),
+            min_available_mb: default_min_available_mb(),
+            native_resume: false,
+            paste_delay_ms: 0,
             binary: default_claude_binary(),
             config_dir: None,
             oauth_token: None,
@@ -171,8 +197,37 @@ impl Config {
         if config.claude_code.max_concurrent == 0 {
             config.claude_code.max_concurrent = 1;
         }
+        let mut names = std::collections::HashSet::new();
+        let mut dirs = std::collections::HashSet::new();
+        for account in &config.claude_code.accounts {
+            if account.name.is_empty()
+                || account.name == "."
+                || account.name == ".."
+                || !account
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || !names.insert(&account.name)
+                || !dirs.insert(&account.config_dir)
+            {
+                return Err(
+                    "accounts need distinct names (letters, digits, ._-) and config directories"
+                        .into(),
+                );
+            }
+        }
+        if config.claude_code.native_resume && config.claude_code.workdir.is_none() {
+            return Err("native_resume needs a stable claude_code.workdir".into());
+        }
+        if config.server.max_parsing == 0 || config.store.max_history_mb == 0 {
+            return Err("max_parsing and max_history_mb must be positive".into());
+        }
         Ok(config)
     }
+}
+
+fn default_min_available_mb() -> u64 {
+    96
 }
 
 fn default_listen() -> String {

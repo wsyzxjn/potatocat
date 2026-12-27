@@ -1,6 +1,10 @@
+use crate::ir::ToolDef;
+use serde_json::Value;
+use std::collections::{BinaryHeap, VecDeque};
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +30,17 @@ pub struct StoredResponse {
     pub system: Vec<String>,
     #[serde(default)]
     pub messages: Vec<Message>,
+    pub response: Value,
+    pub tools: Option<Vec<ToolDef>>,
+    pub warmup: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Head {
+    pub root_id: String,
+    pub instructions: Option<String>,
+    pub depth: usize,
+    pub oldest: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +49,8 @@ pub struct DiskResponseStore {
     ttl: Duration,
     max_disk_bytes: u64,
     pub store_when_false: bool,
+    pub max_history_bytes: u64,
+    heads: Arc<Mutex<VecDeque<(PathBuf, Head)>>>,
 }
 
 impl DiskResponseStore {
@@ -50,6 +67,8 @@ impl DiskResponseStore {
             ttl: Duration::from_secs(cfg.response_ttl_hours.saturating_mul(3600)),
             max_disk_bytes: cfg.max_disk_mb.saturating_mul(1024 * 1024),
             store_when_false: cfg.store_when_false,
+            max_history_bytes: (cfg.max_history_mb as u64).saturating_mul(1024 * 1024),
+            heads: Default::default(),
         })
     }
 
@@ -83,10 +102,63 @@ impl DiskResponseStore {
         scope: &str,
         response_id: &str,
     ) -> Result<Option<StoredResponse>, GatewayError> {
-        let path = self.item_path(scope, response_id)?;
-        if !path.exists() {
-            return Ok(None);
+        let mut remaining = MAX_STORED_NODE_BYTES;
+        self.read_node(scope, response_id, &mut remaining)
+    }
+
+    pub fn remember(&self, scope: &str, id: &str, head: Head) {
+        // Only routing metadata. Larger instructions always use the disk path.
+        if head.instructions.as_ref().is_some_and(|s| s.len() > 16384) {
+            return;
         }
+        if let Ok(path) = self.item_path(scope, id) {
+            let mut heads = self.heads.lock().unwrap();
+            if heads.len() >= 64 {
+                heads.pop_front();
+            }
+            heads.push_back((path, head));
+        }
+    }
+
+    pub fn head(&self, scope: &str, id: &str) -> Option<Head> {
+        let path = self.item_path(scope, id).ok()?;
+        let head = self
+            .heads
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(p, _)| p == &path)?
+            .1
+            .clone();
+        if (!self.ttl.is_zero() && unix_now().saturating_sub(head.oldest) > self.ttl.as_secs())
+            || !path.is_file()
+        {
+            return None;
+        }
+        Some(head)
+    }
+
+    pub fn delete(&self, scope: &str, id: &str) -> Result<bool, GatewayError> {
+        match fs::remove_file(self.item_path(scope, id)?) {
+            Ok(()) => {
+                self.heads.lock().unwrap().clear();
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(GatewayError::Internal(format!(
+                "delete stored response: {e}"
+            ))),
+        }
+    }
+
+    pub fn read_node(
+        &self,
+        scope: &str,
+        response_id: &str,
+        remaining: &mut u64,
+    ) -> Result<Option<StoredResponse>, GatewayError> {
+        let path = self.item_path(scope, response_id)?;
         let file = match fs::File::open(&path) {
             Ok(handle) => handle,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -99,9 +171,17 @@ impl DiskResponseStore {
         };
         let decoder = zstd::stream::read::Decoder::new(file)
             .map_err(|err| GatewayError::Internal(format!("zstd decode init error: {err}")))?;
-        let limited = decoder.take(MAX_STORED_NODE_BYTES.saturating_add(1));
-        let reader = BufReader::with_capacity(16 * 1024, limited);
-        let stored: StoredResponse = serde_json::from_reader(reader)
+        let limit = (*remaining).min(MAX_STORED_NODE_BYTES);
+        let mut reader = BufReader::with_capacity(16 * 1024, decoder.take(limit + 1));
+        let result = serde_json::from_reader(&mut reader);
+        let consumed = limit + 1 - reader.get_ref().limit();
+        if consumed > limit {
+            return Err(GatewayError::PayloadTooLarge(
+                "stored history exceeds byte budget".into(),
+            ));
+        }
+        *remaining -= consumed;
+        let stored: StoredResponse = result
             .map_err(|err| GatewayError::Internal(format!("corrupt stored response: {err}")))?;
         if stored.id != response_id {
             return Ok(None);
@@ -125,93 +205,76 @@ impl DiskResponseStore {
             })?;
         }
 
-        let tmp_name = format!(
-            ".tmp-{}-{}.zst",
-            std::process::id(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        {
-            let file = fs::File::create(&tmp_path)
-                .map_err(|err| GatewayError::Internal(format!("create temp store file: {err}")))?;
-            let encoder = zstd::stream::write::Encoder::new(file, ZSTD_LEVEL)
-                .map_err(|err| GatewayError::Internal(format!("zstd encode init error: {err}")))?;
-            let mut buffered = BufWriter::with_capacity(16 * 1024, encoder);
-            serde_json::to_writer(&mut buffered, record).map_err(|err| {
-                let _ = fs::remove_file(&tmp_path);
-                GatewayError::Internal(format!("serialize stored response: {err}"))
-            })?;
-            buffered.flush().map_err(|err| {
-                let _ = fs::remove_file(&tmp_path);
-                GatewayError::Internal(format!("zstd flush error: {err}"))
-            })?;
-            let inner_encoder = buffered.into_inner().map_err(|err| {
-                let _ = fs::remove_file(&tmp_path);
-                GatewayError::Internal(format!("zstd buffer unwrap error: {err}"))
-            })?;
-            inner_encoder.finish().map_err(|err| {
-                GatewayError::Internal(format!("zstd encode finish error: {err}"))
-            })?;
-        }
-        fs::rename(&tmp_path, &path).map_err(|err| {
-            let _ = fs::remove_file(&tmp_path);
-            GatewayError::Internal(format!("rename stored response: {err}"))
-        })?;
-        Ok(())
+        let write = || -> std::io::Result<()> {
+            let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+            let mut compressor = zstd::stream::write::Encoder::new(&mut file, ZSTD_LEVEL)?;
+            {
+                let mut writer = BufWriter::with_capacity(16384, &mut compressor);
+                serde_json::to_writer(&mut writer, record)?;
+                writer.flush()?;
+            }
+            compressor.finish()?;
+            file.persist(path)?;
+            Ok(())
+        };
+        write().map_err(|e| GatewayError::Internal(format!("write response state: {e}")))
     }
 
     pub fn prune(&self) {
+        const BATCH: usize = 512;
         let now = SystemTime::now();
-        let mut entries: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
-        let Ok(scope_dirs) = fs::read_dir(&self.root) else {
-            return;
-        };
-        for scope_entry in scope_dirs.flatten() {
-            let scope_path = scope_entry.path();
-            if !scope_path.is_dir() {
-                continue;
-            }
-            let Ok(files) = fs::read_dir(&scope_path) else {
-                continue;
+        loop {
+            let mut oldest = BinaryHeap::with_capacity(BATCH + 1);
+            let mut total = 0u64;
+            let Ok(dirs) = fs::read_dir(&self.root) else {
+                return;
             };
-            for file_entry in files.flatten() {
-                let file_path = file_entry.path();
-                let Ok(meta) = file_entry.metadata() else {
+            for scope in dirs.flatten() {
+                let Ok(files) = fs::read_dir(scope.path()) else {
                     continue;
                 };
-                if !meta.is_file() {
-                    continue;
-                }
-                let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-                let expired = self.ttl.as_secs() > 0
-                    && now.duration_since(modified).unwrap_or_default() > self.ttl;
-                if expired {
-                    if let Err(err) = fs::remove_file(&file_path) {
-                        warn!(
-                            "failed to prune expired response {}: {err}",
-                            file_path.display()
-                        );
+                for entry in files.flatten() {
+                    let path = entry.path();
+                    if !entry.file_name().to_string_lossy().ends_with(".json.zst") {
+                        continue;
                     }
-                    continue;
+                    let Ok(meta) = entry.metadata() else { continue };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+                    if !self.ttl.is_zero()
+                        && now.duration_since(modified).unwrap_or_default() > self.ttl
+                    {
+                        if let Err(err) = fs::remove_file(&path) {
+                            warn!("failed to prune response: {err}");
+                        }
+                        continue;
+                    }
+                    if self.max_disk_bytes > 0 {
+                        total = total.saturating_add(meta.len());
+                        oldest.push((modified, path, meta.len()));
+                        if oldest.len() > BATCH {
+                            oldest.pop();
+                        }
+                    }
                 }
-                entries.push((file_path, modified, meta.len()));
             }
-        }
-
-        if self.max_disk_bytes == 0 {
-            return;
-        }
-        let mut total: u64 = entries.iter().map(|item| item.2).sum();
-        if total <= self.max_disk_bytes {
-            return;
-        }
-        entries.sort_by_key(|item| item.1);
-        for (file_path, _, size) in entries {
             if total <= self.max_disk_bytes {
-                break;
+                return;
             }
-            if fs::remove_file(&file_path).is_ok() {
-                total = total.saturating_sub(size);
+            let before = total;
+            for (_, path, size) in oldest.into_sorted_vec() {
+                if total <= self.max_disk_bytes {
+                    break;
+                }
+                if fs::remove_file(path).is_ok() {
+                    total = total.saturating_sub(size);
+                }
+            }
+            self.heads.lock().unwrap().clear();
+            if total == before || total <= self.max_disk_bytes {
+                return;
             }
         }
     }
@@ -241,11 +304,15 @@ mod tests {
             response_ttl_hours: 24,
             max_disk_mb: 64,
             store_when_false: true,
+            ..Default::default()
         };
         let store = DiskResponseStore::new(&cfg).unwrap();
         let rec = StoredResponse {
             id: "resp_test_1".to_string(),
             parent_id: None,
+            tools: None,
+            response: Value::Null,
+            warmup: false,
             model: "claude-opus-4-6".to_string(),
             created_at: unix_now(),
             instructions: Some("be brief".to_string()),

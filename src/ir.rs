@@ -54,6 +54,12 @@ pub struct ToolDef {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanonicalRequest {
+    #[serde(default)]
+    pub options: GenerationOptions,
+    #[serde(default)]
+    pub response_id: Option<String>,
+    #[serde(default)]
+    pub reuse_tools: bool,
     pub model: String,
     pub stream: bool,
     pub system: Vec<String>,
@@ -79,6 +85,24 @@ pub enum StopReason {
     ToolUse,
     MaxTokens,
     Error,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GenerationOptions {
+    pub tool_choice: ToolChoice,
+    pub serial_tools: bool,
+    pub stop_sequences: Vec<String>,
+    pub output_schema: Option<Value>,
+    pub include_usage: bool,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    None,
+    Required,
+    Named(String),
 }
 
 impl StopReason {
@@ -131,6 +155,7 @@ pub enum CanonicalEvent {
         input: Value,
     },
     UsageUpdate(Usage),
+    StopSequence(String),
     MessageEnd {
         stop_reason: StopReason,
         usage: Usage,

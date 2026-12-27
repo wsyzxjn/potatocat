@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
+use crate::metrics;
 use base64::Engine;
 use brotli_decompressor::DecompressorWriter;
 use bytes::Bytes;
@@ -19,8 +20,13 @@ use http::header::{CONTENT_ENCODING, CONTENT_TYPE, HOST, HeaderName};
 use http::{Method, Request, Response, StatusCode, Uri};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Body, Frame, Incoming};
+use hyper::body::Incoming;
 use hyper::service::service_fn;
+use hyper_util::client::legacy::{
+    Client,
+    connect::{Connected, Connection},
+};
+use hyper_util::rt::TokioTimer;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -33,6 +39,8 @@ use rustls::pki_types::ServerName;
 #[cfg(not(feature = "boring-tls"))]
 use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -152,7 +160,7 @@ pub enum TapMessage {
 
 struct SessionEntry {
     nonce: String,
-    tx: mpsc::UnboundedSender<TapMessage>,
+    tx: mpsc::Sender<TapMessage>,
 }
 
 pub struct TapRegistration {
@@ -172,10 +180,9 @@ impl Drop for TapRegistration {
 struct ProxyShared {
     intercept_host: String,
     intercept_port: u16,
-    upstream_override: Option<SocketAddr>,
     upstream_proxy: Option<UpstreamProxy>,
     server_tls: Arc<ServerConfig>,
-    client_tls: OutboundTlsClient,
+    client: Client<Connector, Incoming>,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     next_stream_id: Arc<AtomicI64>,
     usage: Arc<UsageTracker>,
@@ -186,6 +193,79 @@ pub(crate) struct UpstreamProxy {
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) auth_header: Option<String>,
+}
+
+// Hyper owns connection lifetime, HTTP/1 idle reuse and HTTP/2 multiplexing.
+// The connector keeps the configured CONNECT hop and TLS implementation intact.
+#[derive(Clone)]
+struct Connector {
+    tls: OutboundTlsClient,
+    proxy: Option<UpstreamProxy>,
+    upstream: Option<SocketAddr>,
+}
+struct Transport(OutboundTlsStream, bool);
+impl Connection for Transport {
+    fn connected(&self) -> Connected {
+        let conn = Connected::new();
+        if self.1 { conn.negotiated_h2() } else { conn }
+    }
+}
+impl AsyncRead for Transport {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+impl AsyncWrite for Transport {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+impl tower::Service<Uri> for Connector {
+    type Response = TokioIo<Transport>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let config = self.clone();
+        Box::pin(async move {
+            let host = uri
+                .host()
+                .ok_or_else(|| io::Error::other("missing upstream host"))?;
+            let start = Instant::now();
+            let tcp = connect_upstream(
+                host,
+                uri.port_u16().unwrap_or(443),
+                config.upstream,
+                config.proxy.as_ref(),
+            )
+            .await
+            .map_err(io::Error::other)?;
+            let (stream, h2) = config
+                .tls
+                .connect(host, tcp)
+                .await
+                .map_err(io::Error::other)?;
+            metrics::TLS_CONNECTS.inc();
+            metrics::TLS_CONNECT_US.elapsed(start);
+            Ok(TokioIo::new(Transport(stream, h2)))
+        })
+    }
 }
 
 pub struct TapProxy {
@@ -245,13 +325,22 @@ impl TapProxy {
 
         let sessions: Arc<Mutex<HashMap<String, SessionEntry>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let client = Client::builder(TokioExecutor::new())
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(2)
+            .http1_preserve_header_case(true)
+            .build(Connector {
+                tls: client_tls,
+                proxy: upstream_proxy.clone(),
+                upstream: upstream_override,
+            });
         let shared = ProxyShared {
             intercept_host,
             intercept_port,
-            upstream_override,
             upstream_proxy,
             server_tls,
-            client_tls,
+            client,
             sessions: sessions.clone(),
             next_stream_id: Arc::new(AtomicI64::new(1)),
             usage,
@@ -290,11 +379,11 @@ impl TapProxy {
         session_id: &str,
     ) -> (
         TapRegistration,
-        mpsc::UnboundedReceiver<TapMessage>,
+        mpsc::Receiver<TapMessage>,
         Vec<(String, String)>,
     ) {
         let nonce = uuid::Uuid::new_v4().simple().to_string();
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(64);
         if let Ok(mut guard) = self.sessions.lock() {
             guard.insert(
                 session_id.to_string(),
@@ -371,7 +460,7 @@ fn configure_claude_boring_builder(
         .map_err(|err| format!("boring max_proto_version: {err}"))?;
     builder.set_grease_enabled(false);
     builder
-        .set_alpn_protos(b"\x08http/1.1")
+        .set_alpn_protos(b"\x02h2\x08http/1.1")
         .map_err(|err| format!("boring alpn: {err}"))?;
     builder
         .set_cipher_list(CLAUDE_TLS12_CIPHERS)
@@ -415,7 +504,7 @@ pub(crate) fn build_default_client_tls() -> Result<OutboundTlsClient, String> {
         .map_err(|err| format!("client tls versions: {err}"))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(OutboundTlsClient {
         config: Arc::new(cfg),
     })
@@ -658,7 +747,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 fn verify_proxy_auth(
     header: Option<&str>,
     sessions: &Arc<Mutex<HashMap<String, SessionEntry>>>,
-) -> Option<mpsc::UnboundedSender<TapMessage>> {
+) -> Option<mpsc::Sender<TapMessage>> {
     let raw = header?;
     let encoded = raw
         .strip_prefix("Basic ")
@@ -744,7 +833,7 @@ async fn forward_intercepted(
     host: &str,
     port: u16,
     shared: &ProxyShared,
-    session_tx: mpsc::UnboundedSender<TapMessage>,
+    session_tx: mpsc::Sender<TapMessage>,
 ) -> Result<Response<BoxBody<Bytes, hyper::Error>>, String> {
     let path_and_query = req
         .uri()
@@ -760,76 +849,25 @@ async fn forward_intercepted(
         && is_messages_path
         && req_class.map(|cls| cls == "main").unwrap_or(true);
 
-    let tcp = connect_upstream(
-        host,
-        port,
-        shared.upstream_override,
-        shared.upstream_proxy.as_ref(),
-    )
-    .await?;
-    let (tls, is_h2) = shared.client_tls.connect(host, tcp).await?;
-
     let (mut parts, body) = req.into_parts();
-    strip_hop_by_hop_headers(&mut parts.headers, is_h2);
-    if is_h2 {
-        let authority = if port == 443 {
-            host.to_string()
-        } else {
-            format!("{host}:{port}")
-        };
-        parts.uri = Uri::builder()
-            .scheme("https")
-            .authority(authority.as_str())
-            .path_and_query(path_and_query.as_str())
-            .build()
-            .map_err(|err| format!("build h2 uri: {err}"))?;
+    strip_hop_by_hop_headers(&mut parts.headers, true);
+    let authority = if port == 443 {
+        host.to_string()
     } else {
-        parts.uri = path_and_query
-            .parse::<Uri>()
-            .map_err(|err| format!("build h1 uri: {err}"))?;
-        if !parts.headers.contains_key(HOST) {
-            let host_val = if port == 443 {
-                host.to_string()
-            } else {
-                format!("{host}:{port}")
-            };
-            if let Ok(val) = host_val.parse() {
-                parts.headers.insert(HOST, val);
-            }
-        }
-    }
-    let out_req = Request::from_parts(parts, body);
-
-    let upstream_res = if is_h2 {
-        let (mut sender, conn) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
-            .handshake(TokioIo::new(tls))
-            .await
-            .map_err(|err| format!("h2 handshake: {err}"))?;
-        tokio::spawn(async move {
-            if let Err(err) = conn.await {
-                debug!("upstream h2 conn ended: {err}");
-            }
-        });
-        sender
-            .send_request(out_req)
-            .await
-            .map_err(|err| format!("h2 send_request: {err}"))?
-    } else {
-        let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-            .preserve_header_case(true)
-            .handshake(TokioIo::new(tls))
-            .await
-            .map_err(|err| format!("h1 handshake: {err}"))?;
-        tokio::spawn(async move {
-            if let Err(err) = conn.await {
-                debug!("upstream h1 conn ended: {err}");
-            }
-        });
-        sender
-            .send_request(out_req)
-            .await
-            .map_err(|err| format!("h1 send_request: {err}"))?
+        format!("{host}:{port}")
     };
+    parts.uri = Uri::builder()
+        .scheme("https")
+        .authority(authority)
+        .path_and_query(path_and_query)
+        .build()
+        .map_err(|e| format!("upstream URI: {e}"))?;
+    metrics::UPSTREAM_REQUESTS.inc();
+    let upstream_res = shared
+        .client
+        .request(Request::from_parts(parts, body))
+        .await
+        .map_err(|e| format!("upstream request: {e}"))?;
 
     if is_messages_path {
         shared.usage.record_headers(upstream_res.headers());
@@ -856,9 +894,31 @@ async fn forward_intercepted(
         .map(|enc| enc.trim().to_ascii_lowercase())
         .unwrap_or_default();
     let stream_id = shared.next_stream_id.fetch_add(1, Ordering::Relaxed);
-    let _ = session_tx.send(TapMessage::Open { stream_id });
-    let tee = TeeBody::new(res_body, stream_id, &encoding, session_tx);
-    Ok(Response::from_parts(res_parts, tee.boxed()))
+    let _ = session_tx.send(TapMessage::Open { stream_id }).await;
+    let (tx, mut rx) = mpsc::channel::<Bytes>(4);
+    // The synchronous decompressors write to a bounded sink on a blocking worker.
+    // A slow reader eventually pauses upstream reads without losing token deltas.
+    let worker = tokio::task::spawn_blocking(move || {
+        let mut decoder = SseTapDecoder::new(stream_id, &encoding, session_tx.clone());
+        while let Some(bytes) = rx.blocking_recv() {
+            decoder.push(&bytes);
+        }
+        decoder.finish();
+        let _ = session_tx.blocking_send(TapMessage::End { stream_id });
+    });
+    let frames = async_stream::stream! {
+        let mut body=res_body;
+        while let Some(frame)=body.frame().await{
+            if let Ok(f)=&frame && let Some(bytes)=f.data_ref(){let _=tx.send(bytes.clone()).await;}
+            yield frame;
+        }
+        drop(tx);
+        let _=worker.await;
+    };
+    Ok(Response::from_parts(
+        res_parts,
+        http_body_util::StreamBody::new(frames).boxed(),
+    ))
 }
 
 fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, strip_host: bool) {
@@ -879,13 +939,13 @@ fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, strip_host: bool) {
 
 struct SseLineSink {
     stream_id: i64,
-    tx: mpsc::UnboundedSender<TapMessage>,
+    tx: mpsc::Sender<TapMessage>,
     buf: Vec<u8>,
     skipping_overlong: bool,
 }
 
 impl SseLineSink {
-    fn new(stream_id: i64, tx: mpsc::UnboundedSender<TapMessage>) -> Self {
+    fn new(stream_id: i64, tx: mpsc::Sender<TapMessage>) -> Self {
         Self {
             stream_id,
             tx,
@@ -909,7 +969,7 @@ impl SseLineSink {
                 && trimmed != b"[DONE]"
                 && let Ok(event) = serde_json::from_slice::<Value>(trimmed)
             {
-                let _ = self.tx.send(TapMessage::Event {
+                let _ = self.tx.blocking_send(TapMessage::Event {
                     stream_id: self.stream_id,
                     event,
                 });
@@ -991,7 +1051,7 @@ enum SseTapDecoder {
 }
 
 impl SseTapDecoder {
-    fn new(stream_id: i64, encoding: &str, tx: mpsc::UnboundedSender<TapMessage>) -> Self {
+    fn new(stream_id: i64, encoding: &str, tx: mpsc::Sender<TapMessage>) -> Self {
         let sink = SseLineSink::new(stream_id, tx);
         match encoding {
             "gzip" | "x-gzip" => Self::Gzip(GzDecoder::new(sink)),
@@ -1049,76 +1109,6 @@ impl SseTapDecoder {
     }
 }
 
-struct TeeBody {
-    inner: Incoming,
-    stream_id: i64,
-    decoder: SseTapDecoder,
-    tx: mpsc::UnboundedSender<TapMessage>,
-    ended: bool,
-}
-
-impl TeeBody {
-    fn new(
-        inner: Incoming,
-        stream_id: i64,
-        encoding: &str,
-        tx: mpsc::UnboundedSender<TapMessage>,
-    ) -> Self {
-        let decoder = SseTapDecoder::new(stream_id, encoding, tx.clone());
-        Self {
-            inner,
-            stream_id,
-            decoder,
-            tx,
-            ended: false,
-        }
-    }
-
-    fn emit_end(&mut self) {
-        if !self.ended {
-            self.ended = true;
-            self.decoder.finish();
-            let _ = self.tx.send(TapMessage::End {
-                stream_id: self.stream_id,
-            });
-        }
-    }
-}
-
-impl Body for TeeBody {
-    type Data = Bytes;
-    type Error = hyper::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        match Pin::new(&mut self.inner).poll_frame(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    self.decoder.push(data);
-                }
-                Poll::Ready(Some(Ok(frame)))
-            }
-            Poll::Ready(Some(Err(err))) => {
-                self.emit_end();
-                Poll::Ready(Some(Err(err)))
-            }
-            Poll::Ready(None) => {
-                self.emit_end();
-                Poll::Ready(None)
-            }
-        }
-    }
-}
-
-impl Drop for TeeBody {
-    fn drop(&mut self) {
-        self.emit_end();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1131,8 +1121,21 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_tees_gzip_sse_and_rejects_bad_auth() {
+        proxy_roundtrip(false).await;
+    }
+
+    #[tokio::test]
+    async fn proxy_negotiates_and_reuses_http2() {
+        proxy_roundtrip(true).await;
+    }
+
+    async fn proxy_roundtrip(h2: bool) {
         // Start a mock HTTPS "api.anthropic.com" upstream server on 127.0.0.1:0
-        let (upstream_ca_pem, upstream_tls) = generate_ephemeral_tls("api.anthropic.com").unwrap();
+        let (upstream_ca_pem, mut upstream_tls) =
+            generate_ephemeral_tls("api.anthropic.com").unwrap();
+        if h2 {
+            Arc::make_mut(&mut upstream_tls).alpn_protocols = vec![b"h2".to_vec()];
+        }
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_listener.local_addr().unwrap();
 
@@ -1167,9 +1170,16 @@ mod tests {
                     )
                 }
             });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(tls), svc)
-                .await;
+            if h2 {
+                assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            } else {
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            }
         });
 
         let der = decode_pem_cert(&upstream_ca_pem).unwrap();
@@ -1196,7 +1206,7 @@ mod tests {
                 .unwrap()
                 .with_root_certificates(roots)
                 .with_no_client_auth();
-            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             OutboundTlsClient {
                 config: Arc::new(cfg),
             }
@@ -1316,7 +1326,22 @@ mod tests {
         assert_eq!(snap.windows[0].kind, "five_hour");
         assert_eq!(snap.windows[0].used_percent, 35.0);
         assert_eq!(snap.windows[0].resets_at, Some(4_102_444_800));
-        let _ = upstream_task.await;
+        // This fixture accepts exactly one TCP connection. A second successful
+        // exchange must reuse the existing upstream transport.
+        let req = Request::builder()
+            .uri("/v1/messages")
+            .header(HOST, "api.anthropic.com")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(3), sender.send_request(req))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        second.into_body().collect().await.unwrap();
+        drop(sender);
+        drop(proxy);
+        upstream_task.abort();
     }
 
     fn decode_pem_cert(pem: &str) -> Option<CertificateDer<'static>> {

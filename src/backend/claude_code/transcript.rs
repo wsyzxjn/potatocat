@@ -1,6 +1,9 @@
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 use serde_json::Value;
 
@@ -15,6 +18,8 @@ pub enum TranscriptRow {
         model: String,
         content: Vec<Value>,
         usage: Usage,
+        truncated: bool,
+        stop_sequence: Option<String>,
     },
     ApiError {
         status: u16,
@@ -28,6 +33,8 @@ pub struct TranscriptTail {
     session_id: String,
     start_offset: u64,
     reader: Option<BufReader<File>>,
+    pub changed: Arc<Notify>,
+    watcher: Option<RecommendedWatcher>,
     partial: Vec<u8>,
     failed: bool,
 }
@@ -44,6 +51,8 @@ impl TranscriptTail {
             start_offset,
             reader: None,
             partial: Vec::new(),
+            changed: Default::default(),
+            watcher: None,
             failed: false,
         }
     }
@@ -59,6 +68,15 @@ impl TranscriptTail {
             if self.start_offset > 0 {
                 let _ = file.seek(SeekFrom::Start(self.start_offset));
             }
+            let changed = self.changed.clone();
+            if let Ok(mut watcher) =
+                notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
+                    changed.notify_one()
+                })
+                && watcher.watch(&path, RecursiveMode::NonRecursive).is_ok()
+            {
+                self.watcher = Some(watcher);
+            }
             self.reader = Some(BufReader::with_capacity(64 * 1024, file));
         }
 
@@ -66,20 +84,39 @@ impl TranscriptTail {
         let Some(reader) = self.reader.as_mut() else {
             return rows;
         };
-        loop {
-            let mut chunk = Vec::new();
-            match reader.read_until(b'\n', &mut chunk) {
-                Ok(0) => break,
-                Ok(_) => {
-                    self.partial.extend_from_slice(&chunk);
-                    if self.partial.last() == Some(&b'\n') {
-                        let line = std::mem::take(&mut self.partial);
-                        if let Some(parsed) = parse_row(&line, &mut self.failed) {
-                            rows.push(parsed);
-                        }
+        const MAX_LINE: usize = 16 * 1024 * 1024;
+        let mut read = 0;
+        while rows.len() < 64 {
+            let left = MAX_LINE + 1 - self.partial.len();
+            match (&mut *reader)
+                .take(left as u64)
+                .read_until(b'\n', &mut self.partial)
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) if self.partial.len() > MAX_LINE => {
+                    self.partial = Vec::new();
+                    self.failed = true;
+                    rows.push(TranscriptRow::ApiError {
+                        status: 502,
+                        message: "transcript line exceeds 16 MiB".into(),
+                    });
+                    break;
+                }
+                Ok(size) if self.partial.last() == Some(&b'\n') => {
+                    read += size;
+                    if let Some(parsed) = parse_row(&self.partial, &mut self.failed) {
+                        rows.push(parsed);
+                    }
+                    self.partial.clear();
+                    if self.partial.capacity() > 256 * 1024 {
+                        self.partial = Vec::new();
                     }
                 }
-                Err(_) => break,
+                Ok(_) => break,
+            }
+            if read >= 1024 * 1024 || rows.len() == 64 {
+                self.changed.notify_one();
+                break;
             }
         }
         rows
@@ -99,7 +136,7 @@ fn find_transcript_file(projects_dir: &Path, session_id: &str) -> Option<PathBuf
 }
 
 fn parse_row(line: &[u8], failed: &mut bool) -> Option<TranscriptRow> {
-    let root: Value = serde_json::from_slice(line).ok()?;
+    let mut root: Value = serde_json::from_slice(line).ok()?;
     if root.get("isSidechain").and_then(Value::as_bool) == Some(true) {
         return None;
     }
@@ -118,7 +155,7 @@ fn parse_row(line: &[u8], failed: &mut bool) -> Option<TranscriptRow> {
             }
         }
         "assistant" => {
-            let msg = root.get("message")?;
+            let mut msg = root.get_mut("message")?.take();
             let id = msg
                 .get("id")
                 .and_then(Value::as_str)
@@ -129,11 +166,10 @@ fn parse_row(line: &[u8], failed: &mut bool) -> Option<TranscriptRow> {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            let content = msg
-                .get("content")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let content = match msg.get_mut("content").map(Value::take).unwrap_or_default() {
+                Value::Array(parts) => parts,
+                _ => Vec::new(),
+            };
             let is_api_error = root
                 .get("isApiErrorMessage")
                 .and_then(Value::as_bool)
@@ -170,6 +206,8 @@ fn parse_row(line: &[u8], failed: &mut bool) -> Option<TranscriptRow> {
                 model,
                 content,
                 usage,
+                truncated: msg["stop_reason"] == "max_tokens",
+                stop_sequence: msg["stop_sequence"].as_str().map(str::to_owned),
             });
         }
         "system" if root.get("subtype").and_then(Value::as_str) == Some("turn_duration") => {

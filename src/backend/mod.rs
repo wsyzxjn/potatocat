@@ -107,6 +107,19 @@ pub trait Backend: Send + Sync {
     fn name(&self) -> &'static str;
     fn models(&self) -> Vec<ModelInfo>;
     fn supports_model(&self, model: &str) -> bool;
+    async fn try_delta(
+        &self,
+        _parent: &str,
+        _req: &mut CanonicalRequest,
+    ) -> Result<Option<EventStream>, GatewayError> {
+        Ok(None)
+    }
+    async fn status(&self) -> serde_json::Value {
+        serde_json::json!({"provider":self.name(),"ready":true})
+    }
+    fn all_usage(&self) -> Vec<UsageSnapshot> {
+        self.usage().into_iter().collect()
+    }
     async fn invoke(&self, req: CanonicalRequest) -> Result<EventStream, GatewayError>;
     fn usage(&self) -> Option<UsageSnapshot> {
         None
@@ -151,10 +164,18 @@ impl BackendRegistry {
         out
     }
 
+    pub async fn status(&self) -> Vec<serde_json::Value> {
+        let mut status = Vec::new();
+        for backend in &self.backends {
+            status.push(backend.status().await);
+        }
+        status
+    }
+
     pub fn usage_snapshots(&self) -> Vec<UsageSnapshot> {
         self.backends
             .iter()
-            .filter_map(|backend| backend.usage())
+            .flat_map(|backend| backend.all_usage())
             .collect()
     }
 }

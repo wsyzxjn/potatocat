@@ -2,6 +2,7 @@ mod backend;
 mod config;
 mod error;
 mod ir;
+mod metrics;
 mod protocol;
 mod server;
 mod store;
@@ -13,7 +14,7 @@ use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use crate::backend::BackendRegistry;
-use crate::backend::claude_code::ClaudeCodeBackend;
+use crate::backend::claude_code::configured;
 use crate::backend::claude_code::mcp_helper::run_mcp_helper;
 use crate::config::Config;
 
@@ -116,10 +117,7 @@ fn main() -> ExitCode {
             let result = runtime.block_on(async move {
                 let mut registry = BackendRegistry::new();
                 if cfg.claude_code.enabled {
-                    registry.register(ClaudeCodeBackend::new(
-                        cfg.claude_code.clone(),
-                        &cfg.store.state_dir,
-                    ));
+                    registry.register(configured(cfg.claude_code.clone(), &cfg.store.state_dir));
                 }
                 server::serve(cfg, registry).await
             });

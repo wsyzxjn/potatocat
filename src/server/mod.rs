@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, State, WebSocketUpgrade};
+mod compression;
+use crate::metrics;
+use axum::extract::{DefaultBodyLimit, FromRequest, Path, State, WebSocketUpgrade};
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -9,6 +11,7 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::info;
 
 use crate::backend::BackendRegistry;
@@ -21,6 +24,7 @@ use crate::store::{DiskResponseStore, unix_now};
 
 #[derive(Clone)]
 pub struct AppState {
+    pub parsing: Arc<Semaphore>,
     pub api_keys: Arc<Vec<String>>,
     pub max_body_bytes: usize,
     pub backends: Arc<BackendRegistry>,
@@ -31,6 +35,13 @@ pub fn build_router(state: AppState) -> Router {
     let limit = state.max_body_bytes.saturating_add(1024 * 1024);
     Router::new()
         .route("/health", get(health))
+        .route("/readyz", get(ready))
+        .route("/metrics", get(metrics_json))
+        .route(
+            "/v1/responses/{id}",
+            get(get_response).delete(delete_response),
+        )
+        .route("/responses/{id}", get(get_response).delete(delete_response))
         .route("/v1/models", get(list_models))
         .route("/v1/usage", get(get_usage))
         .route("/v1/messages", post(handle_anthropic))
@@ -43,6 +54,7 @@ pub fn build_router(state: AppState) -> Router {
             "/responses",
             post(handle_responses).get(handle_responses_ws),
         )
+        .layer(axum::middleware::from_fn(compression::encode))
         .layer(DefaultBodyLimit::max(limit))
         .with_state(state)
 }
@@ -64,6 +76,7 @@ pub async fn serve(cfg: Config, backends: BackendRegistry) -> Result<(), String>
 
     let max_body_bytes = cfg.server.max_body_mb.saturating_mul(1024 * 1024);
     let state = AppState {
+        parsing: Arc::new(Semaphore::new(cfg.server.max_parsing)),
         api_keys: Arc::new(cfg.server.api_keys.clone()),
         max_body_bytes,
         backends: Arc::new(backends),
@@ -145,6 +158,93 @@ async fn health() -> impl IntoResponse {
         "service": "potatocat",
         "version": env!("CARGO_PKG_VERSION")
     }))
+}
+
+async fn ready(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(e) = authenticate(&headers, &state.api_keys) {
+        return e.into_response();
+    }
+    let providers = state.backends.status().await;
+    let dir = state.store.root_dir().to_owned();
+    let writable = tokio::task::spawn_blocking(move || tempfile::tempfile_in(dir).is_ok())
+        .await
+        .unwrap_or(false);
+    let ready = writable && providers.iter().any(|s| s["ready"] == true);
+    let code = if ready {
+        http::StatusCode::OK
+    } else {
+        http::StatusCode::SERVICE_UNAVAILABLE
+    };
+    (
+        code,
+        Json(json!({"ready":ready,"store_writable":writable,"providers":providers})),
+    )
+        .into_response()
+}
+
+async fn metrics_json(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(e) = authenticate(&headers, &state.api_keys) {
+        return e.into_response();
+    }
+    Json(json!({"counters":metrics::snapshot(),"providers":state.backends.status().await,
+        "gateway_rss_bytes":metrics::rss_bytes(std::process::id()),"claude_rss_bytes":metrics::claude_rss_bytes(),"available_mb":metrics::available_mb(),
+        "free_parsers":state.parsing.available_permits()})).into_response()
+}
+
+async fn get_response(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, GatewayError> {
+    let scope = authenticate(&headers, &state.api_keys)?;
+    let _permit = admit(&state.parsing)?;
+    let record = tokio::task::spawn_blocking(move || state.store.get(&scope, &id))
+        .await
+        .map_err(|err| GatewayError::Internal(err.to_string()))??
+        .ok_or_else(|| GatewayError::NotFound("response not found".into()))?;
+    Ok(Json(record.response).into_response())
+}
+
+async fn delete_response(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, GatewayError> {
+    let scope = authenticate(&headers, &state.api_keys)?;
+    let found =
+        tokio::task::spawn_blocking(move || state.store.delete(&scope, &id).map(|ok| (id, ok)))
+            .await
+            .map_err(|err| GatewayError::Internal(err.to_string()))??;
+    if !found.1 {
+        return Err(GatewayError::NotFound("response not found".into()));
+    }
+    Ok(Json(json!({"id":found.0,"object":"response.deleted","deleted":true})).into_response())
+}
+
+pub(crate) fn admit(parsing: &Arc<Semaphore>) -> Result<OwnedSemaphorePermit, GatewayError> {
+    parsing.clone().try_acquire_owned().map_err(|_| {
+        metrics::PARSE_BUSY.inc();
+        GatewayError::Busy("request parsing capacity exhausted".into())
+    })
+}
+struct Input(String, HeaderMap, Bytes, OwnedSemaphorePermit);
+impl FromRequest<AppState> for Input {
+    type Rejection = Response;
+    async fn from_request(req: axum::extract::Request, state: &AppState) -> Result<Self, Response> {
+        let protocol = match req.uri().path() {
+            "/v1/messages" => Protocol::Anthropic,
+            "/v1/chat/completions" => Protocol::Chat,
+            _ => Protocol::Responses,
+        };
+        let headers = req.headers().clone();
+        let scope = authenticate(&headers, &state.api_keys)
+            .map_err(|e| e.into_protocol_response(protocol))?;
+        let permit = admit(&state.parsing).map_err(|e| e.into_protocol_response(protocol))?;
+        let raw = Bytes::from_request(req, state)
+            .await
+            .map_err(|e| e.into_response())?;
+        Ok(Self(scope, headers, raw, permit))
+    }
 }
 
 async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -243,13 +343,8 @@ async fn decode_json_async(
 
 async fn handle_anthropic(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    raw: Bytes,
+    Input(scope, headers, raw, permit): Input,
 ) -> Response {
-    let scope = match authenticate(&headers, &state.api_keys) {
-        Ok(sc) => sc,
-        Err(err) => return err.into_protocol_response(Protocol::Anthropic),
-    };
     let session_hint = extract_session_header(&headers);
     let root = match decode_json_async(&headers, raw, state.max_body_bytes).await {
         Ok(val) => val,
@@ -259,6 +354,7 @@ async fn handle_anthropic(
         Ok(parsed) => parsed,
         Err(err) => return err.into_protocol_response(Protocol::Anthropic),
     };
+    drop(permit);
     let stream_flag = req.stream;
     let model = req.model.clone();
     let backend = match state.backends.resolve(&model) {
@@ -290,11 +386,10 @@ async fn handle_anthropic(
     resp
 }
 
-async fn handle_chat(State(state): State<AppState>, headers: HeaderMap, raw: Bytes) -> Response {
-    let scope = match authenticate(&headers, &state.api_keys) {
-        Ok(sc) => sc,
-        Err(err) => return err.into_protocol_response(Protocol::Chat),
-    };
+async fn handle_chat(
+    State(state): State<AppState>,
+    Input(scope, headers, raw, permit): Input,
+) -> Response {
     let session_hint = extract_session_header(&headers);
     let root = match decode_json_async(&headers, raw, state.max_body_bytes).await {
         Ok(val) => val,
@@ -304,7 +399,9 @@ async fn handle_chat(State(state): State<AppState>, headers: HeaderMap, raw: Byt
         Ok(parsed) => parsed,
         Err(err) => return err.into_protocol_response(Protocol::Chat),
     };
+    drop(permit);
     let stream_flag = req.stream;
+    let include_usage = req.options.include_usage;
     let model = req.model.clone();
     let backend = match state.backends.resolve(&model) {
         Ok(found) => found,
@@ -315,7 +412,7 @@ async fn handle_chat(State(state): State<AppState>, headers: HeaderMap, raw: Byt
         Err(err) => return err.into_protocol_response(Protocol::Chat),
     };
     if stream_flag {
-        chat::render_stream(model, events)
+        chat::render_stream(model, events, include_usage)
     } else {
         match chat::render_json(model, events).await {
             Ok(resp) => resp,
@@ -326,36 +423,25 @@ async fn handle_chat(State(state): State<AppState>, headers: HeaderMap, raw: Byt
 
 async fn handle_responses(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    raw: Bytes,
+    Input(scope, headers, raw, permit): Input,
 ) -> Response {
-    let scope = match authenticate(&headers, &state.api_keys) {
-        Ok(sc) => sc,
-        Err(err) => return err.into_protocol_response(Protocol::Responses),
-    };
     let session_hint = extract_session_header(&headers);
-    let headers_owned = headers;
-    let max_body_bytes = state.max_body_bytes;
-    let store_ref = state.store.clone();
-    let parsed = tokio::task::spawn_blocking(move || {
-        let root = decode_json_body(&headers_owned, raw, max_body_bytes)?;
-        responses::parse_request_value(root, scope, session_hint, &store_ref)
-    })
+    let root = match decode_json_async(&headers, raw, state.max_body_bytes).await {
+        Ok(v) => v,
+        Err(e) => return e.into_response(),
+    };
+    let (events, ctx, stream_flag) = match responses::prepare(
+        root,
+        scope,
+        session_hint,
+        state.store.clone(),
+        &state.backends,
+        permit,
+    )
     .await
-    .map_err(|err| GatewayError::Internal(format!("responses parse task failed: {err}")))
-    .and_then(|res| res);
-    let (req, ctx) = match parsed {
+    {
         Ok(parsed) => parsed,
-        Err(err) => return err.into_protocol_response(Protocol::Responses),
-    };
-    let stream_flag = req.stream;
-    let backend = match state.backends.resolve(&req.model) {
-        Ok(found) => found,
-        Err(err) => return err.into_protocol_response(Protocol::Responses),
-    };
-    let events = match backend.invoke(req).await {
-        Ok(stream) => stream,
-        Err(err) => return err.into_protocol_response(Protocol::Responses),
+        Err(e) => return e.into_response(),
     };
     if stream_flag {
         responses::render_stream(ctx, state.store.clone(), events)
@@ -377,12 +463,15 @@ async fn handle_responses_ws(
         Err(err) => return err.into_protocol_response(Protocol::Responses),
     };
     let session_hint = extract_session_header(&headers);
-    let backends = state.backends.clone();
-    let store = state.store.clone();
-    let max_body_bytes = state.max_body_bytes;
-    ws.on_upgrade(move |socket| {
-        responses_ws::handle_socket(socket, scope, session_hint, backends, store, max_body_bytes)
-    })
+    let compressed = headers
+        .get("x-potatocat-accept-encoding")
+        .is_some_and(|h| h == "zstd");
+    let limit = state.max_body_bytes.saturating_add(1024 * 1024);
+    ws.max_frame_size(limit)
+        .max_message_size(limit)
+        .on_upgrade(move |socket| {
+            responses_ws::handle_socket(socket, scope, session_hint, state, compressed)
+        })
 }
 
 #[cfg(test)]
@@ -463,12 +552,14 @@ mod tests {
                 response_ttl_hours: 24,
                 max_disk_mb: 64,
                 store_when_false: true,
+                ..Default::default()
             })
             .unwrap(),
         );
         let mut registry = BackendRegistry::new();
         registry.register(Arc::new(backend));
         let app = build_router(AppState {
+            parsing: Arc::new(Semaphore::new(2)),
             api_keys: Arc::new(vec!["secret-key".to_string()]),
             max_body_bytes: 8 * 1024,
             backends: Arc::new(registry),
@@ -736,5 +827,50 @@ mod tests {
             .unwrap();
         let chat_json: serde_json::Value = serde_json::from_slice(&chat_bytes).unwrap();
         assert_eq!(chat_json["choices"][0]["message"]["content"], "msgs=1");
+    }
+
+    #[tokio::test]
+    async fn usage_chunk_and_http_compression_negotiation() {
+        let (app, _tmp) = test_app(MockBackend::default());
+        for include in [true, false] {
+            let body=serde_json::to_vec(&json!({"model":"claude-test","messages":[],"stream":true,"stream_options":{"include_usage":include}})).unwrap();
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/chat/completions")
+                        .header("x-api-key", "secret-key")
+                        .header("accept-encoding", "gzip;q=0, zstd")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.headers()["content-encoding"], "zstd");
+            let bytes = axum::body::to_bytes(res.into_body(), 65536).await.unwrap();
+            let text =
+                String::from_utf8(zstd::stream::decode_all(bytes.as_ref()).unwrap()).unwrap();
+            assert!(text.contains("[DONE]"));
+            assert_eq!(text.contains(r#""choices":[]"#), include);
+            assert_eq!(text.contains("total_tokens"), include);
+        }
+        for uri in ["/metrics", "/readyz", "/responses/resp_x"] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    #[test]
+    fn parse_capacity_is_independent_of_pty_slots() {
+        let slots = Arc::new(Semaphore::new(1));
+        let first = admit(&slots).unwrap();
+        assert!(matches!(admit(&slots), Err(GatewayError::Busy(_))));
+        drop(first);
+        assert!(admit(&slots).is_ok());
     }
 }

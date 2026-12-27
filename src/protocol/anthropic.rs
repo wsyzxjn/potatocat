@@ -30,10 +30,7 @@ pub fn parse_request_value(
         .to_string();
 
     let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let max_tokens = obj
-        .get("max_tokens")
-        .and_then(Value::as_u64)
-        .map(|val| val as u32);
+    let (options, max_tokens) = super::options::parse(obj, super::Protocol::Anthropic)?;
 
     let mut system = Vec::new();
     if let Some(sys_val) = obj.get("system") {
@@ -123,7 +120,11 @@ pub fn parse_request_value(
             .map(ToOwned::to_owned)
     });
 
+    options.apply_tools(&mut tools)?;
     Ok(CanonicalRequest {
+        options,
+        response_id: None,
+        reuse_tools: false,
         model,
         stream,
         system,
@@ -257,6 +258,7 @@ pub fn render_stream(model: String, mut events: EventStream) -> Response {
         let mut tool_sent_delta: HashMap<String, bool> = HashMap::new();
         let mut final_usage = Usage::default();
         let mut final_stop = StopReason::EndTurn;
+        let mut stop_sequence = None;
 
         while let Some(ev) = events.next().await {
             match ev {
@@ -509,6 +511,7 @@ pub fn render_stream(model: String, mut events: EventStream) -> Response {
                         )))
                         .await;
                 }
+                CanonicalEvent::StopSequence(value) => stop_sequence = Some(value),
                 CanonicalEvent::UsageUpdate(usage) => {
                     final_usage = usage;
                 }
@@ -557,7 +560,7 @@ pub fn render_stream(model: String, mut events: EventStream) -> Response {
             .send(Ok(Event::default().event("message_delta").data(
                 json!({
                     "type": "message_delta",
-                    "delta": {"stop_reason": final_stop.as_anthropic(), "stop_sequence": null},
+                    "delta": {"stop_reason": if stop_sequence.is_some() {"stop_sequence"} else {final_stop.as_anthropic()}, "stop_sequence": stop_sequence},
                     "usage": {
                         "output_tokens": final_usage.output_tokens,
                         "input_tokens": final_usage.input_tokens,
@@ -585,6 +588,7 @@ pub async fn render_json(model: String, mut events: EventStream) -> Result<Respo
     let mut tools: Vec<Value> = Vec::new();
     let mut usage = Usage::default();
     let mut stop_reason = StopReason::EndTurn;
+    let mut stop_sequence = None;
 
     while let Some(ev) = events.next().await {
         match ev {
@@ -612,6 +616,7 @@ pub async fn render_json(model: String, mut events: EventStream) -> Result<Respo
                 tools
                     .push(json!({"type": "tool_use", "id": tool_id, "name": name, "input": input}));
             }
+            CanonicalEvent::StopSequence(value) => stop_sequence = Some(value),
             CanonicalEvent::UsageUpdate(ev_usage) => usage = ev_usage,
             CanonicalEvent::MessageEnd {
                 stop_reason: reason,
@@ -648,8 +653,8 @@ pub async fn render_json(model: String, mut events: EventStream) -> Result<Respo
         "role": "assistant",
         "model": actual_model,
         "content": content,
-        "stop_reason": stop_reason.as_anthropic(),
-        "stop_sequence": null,
+        "stop_reason": if stop_sequence.is_some() {"stop_sequence"}else{stop_reason.as_anthropic()},
+        "stop_sequence": stop_sequence,
         "usage": {
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,

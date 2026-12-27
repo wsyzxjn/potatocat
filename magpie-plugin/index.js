@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import { gzipSync, zstdCompressSync as nodeZstdCompressSync } from "node:zlib"
+import { gzipSync, zstdCompressSync as nodeZstdCompressSync, zstdDecompressSync } from "node:zlib"
 
 const PROVIDER_ID = "potatocat"
 const DEFAULT_BASE_URL = "http://127.0.0.1:3426"
@@ -320,6 +320,7 @@ class SessionWsPool {
       let ws
       try {
         ws = new WebSocket(wsUrl, { headers })
+        ws.binaryType = "arraybuffer"
       } catch (err) {
         reject(err)
         return
@@ -374,6 +375,7 @@ function sseChunk(eventName, dataText) {
 function buildTurnPayload(parsedBody, sessionState, enableIncremental) {
   const instructions = String(parsedBody.instructions ?? "").trim()
   const instructionsHash = sha256(instructions)
+  const toolsHash = sha256(stableJson(parsedBody.tools ?? []))
   const inputItems = normalizeInputItems(parsedBody.input)
   const { hashes: incomingHashes, indices } = normalizeFingerprintList(inputItems)
 
@@ -399,24 +401,30 @@ function buildTurnPayload(parsedBody, sessionState, enableIncremental) {
         previous_response_id: sessionState.responseId,
         input: deltaItems,
       }
-      return { payload, usedIncremental: true, instructionsHash, incomingHashes }
+      if (parsedBody.tools?.length && toolsHash === sessionState.toolsHash) {
+        delete payload.tools
+        payload.potatocat_reuse_tools = true
+      }
+      return { payload, usedIncremental: true, instructionsHash, incomingHashes, toolsHash }
     }
   }
 
   return {
     payload: parsedBody,
     usedIncremental: false,
+    toolsHash,
     instructionsHash,
     incomingHashes,
   }
 }
 
-function recordCompletedTurn(stateStore, stateKey, instructionsHash, incomingHashes, completedResponse) {
+function recordCompletedTurn(stateStore, stateKey, instructionsHash, incomingHashes, toolsHash, completedResponse) {
   if (!completedResponse || typeof completedResponse.id !== "string" || !completedResponse.id) return
   const outputItems = Array.isArray(completedResponse.output) ? completedResponse.output : []
   const { hashes: outputHashes } = normalizeFingerprintList(outputItems)
   stateStore.set(stateKey, {
     responseId: completedResponse.id,
+    toolsHash,
     instructionsHash,
     itemHashes: [...incomingHashes, ...outputHashes],
   })
@@ -504,25 +512,23 @@ function runWsTurn(pool, poolKey, entry, payloadObj, opts) {
 
     const onMessage = (ev) => {
       if (finished) return
-      const raw = typeof ev.data === "string" ? ev.data : Buffer.from(ev.data).toString("utf8")
-      let parsed
+      let raw, parsed
       try {
+        raw = typeof ev.data === "string" ? ev.data : zstdDecompressSync(Buffer.from(ev.data), { maxOutputLength: 128 * 1024 * 1024 }).toString("utf8")
         parsed = JSON.parse(raw)
       } catch {
+        onError()
         return
       }
       const evType = parsed?.type || ""
 
+      const completed = evType === "response.completed" || evType === "response.incomplete"
       if (!started && evType === "error") {
         const code = parsed?.error?.code || ""
         const status = Number(parsed?.status) || 400
         finishTurn(false)
-        if (code === "previous_response_not_found") {
-          resolve({ retryFull: true, turnDone })
-          return
-        }
         resolve({
-          retryFull: false,
+          retryFull: code === "previous_response_not_found",
           turnDone,
           response: new Response(JSON.stringify({ error: parsed.error || { message: "gateway error" } }), {
             status,
@@ -539,8 +545,8 @@ function runWsTurn(pool, poolKey, entry, payloadObj, opts) {
             start(ctrl) {
               controller = ctrl
               ctrl.enqueue(encoder.encode(sseChunk(evType, raw)))
-              if (evType === "response.completed" || evType === "response.failed" || evType === "error") {
-                if (evType === "response.completed") onCompleted(parsed.response)
+              if (completed || evType === "response.failed" || evType === "error") {
+                if (completed) onCompleted(parsed.response)
                 ctrl.close()
                 finishTurn(false)
               }
@@ -565,8 +571,8 @@ function runWsTurn(pool, poolKey, entry, payloadObj, opts) {
         try {
           controller?.enqueue(encoder.encode(sseChunk(evType, raw)))
         } catch {}
-        if (evType === "response.completed" || evType === "response.failed" || evType === "error") {
-          if (evType === "response.completed") onCompleted(parsed.response)
+        if (completed || evType === "response.failed" || evType === "error") {
+          if (completed) onCompleted(parsed.response)
           try {
             controller?.close()
           } catch {}
@@ -575,7 +581,7 @@ function runWsTurn(pool, poolKey, entry, payloadObj, opts) {
         return
       }
 
-      if (evType === "response.completed") {
+      if (completed) {
         started = true
         onCompleted(parsed.response)
         finishTurn(false)
@@ -629,7 +635,7 @@ function runWsTurn(pool, poolKey, entry, payloadObj, opts) {
   })
 }
 
-function tapSseResponse(res, onCompleted) {
+function tapSseResponse(res, onCompleted, responseHeaders) {
   if (!res.body) return res
   const decoder = new TextDecoder()
   let buffer = ""
@@ -641,13 +647,13 @@ function tapSseResponse(res, onCompleted) {
       while ((idx = buffer.indexOf("\n\n")) !== -1) {
         const block = buffer.slice(0, idx)
         buffer = buffer.slice(idx + 2)
-        if (!block.includes("response.completed")) continue
+        if (!block.includes("response.completed") && !block.includes("response.incomplete")) continue
         for (const line of block.split("\n")) {
           if (!line.startsWith("data:")) continue
           const dataText = line.slice(5).trim()
           try {
             const parsed = JSON.parse(dataText)
-            if (parsed?.type === "response.completed" && parsed.response) {
+            if (["response.completed", "response.incomplete"].includes(parsed?.type) && parsed.response) {
               onCompleted(parsed.response)
             }
           } catch {}
@@ -655,12 +661,12 @@ function tapSseResponse(res, onCompleted) {
       }
     },
     flush() {
-      if (!buffer.includes("response.completed")) return
+      if (!buffer.includes("response.completed") && !buffer.includes("response.incomplete")) return
       for (const line of buffer.split("\n")) {
         if (!line.startsWith("data:")) continue
         try {
           const parsed = JSON.parse(line.slice(5).trim())
-          if (parsed?.type === "response.completed" && parsed.response) {
+          if (["response.completed", "response.incomplete"].includes(parsed?.type) && parsed.response) {
             onCompleted(parsed.response)
           }
         } catch {}
@@ -670,7 +676,7 @@ function tapSseResponse(res, onCompleted) {
   return new Response(res.body.pipeThrough(transform), {
     status: res.status,
     statusText: res.statusText,
-    headers: res.headers,
+    headers: responseHeaders,
   })
 }
 
@@ -694,22 +700,24 @@ async function sendHttpTurn(url, headers, payloadObj, opts) {
     signal,
   })
 
+  // fetch has already decoded the body. Do not advertise the wire encoding again.
+  const responseHeaders = new Headers(res.headers)
+  responseHeaders.delete("content-encoding")
+  responseHeaders.delete("content-length")
   const ctype = (res.headers.get("content-type") || "").toLowerCase()
   if (res.ok && ctype.includes("text/event-stream")) {
-    return { retryFull: false, response: tapSseResponse(res, onCompleted) }
+    return { retryFull: false, response: tapSseResponse(res, onCompleted, responseHeaders) }
   }
 
   const text = await res.text()
   if (!res.ok) {
+    let retryFull = false
     try {
-      const errJson = JSON.parse(text)
-      if (errJson?.error?.code === "previous_response_not_found") {
-        return { retryFull: true, response: null }
-      }
+      retryFull = JSON.parse(text)?.error?.code === "previous_response_not_found"
     } catch {}
     return {
-      retryFull: false,
-      response: new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers }),
+      retryFull,
+      response: new Response(text, { status: res.status, statusText: res.statusText, headers: responseHeaders }),
     }
   }
 
@@ -719,7 +727,7 @@ async function sendHttpTurn(url, headers, payloadObj, opts) {
   } catch {}
   return {
     retryFull: false,
-    response: new Response(text, { status: res.status, statusText: res.statusText, headers: res.headers }),
+    response: new Response(text, { status: res.status, statusText: res.statusText, headers: responseHeaders }),
   }
 }
 
@@ -786,8 +794,11 @@ export const PotatocatPlugin = async (input) => {
         const res = await fetch(baseUrl + "/v1/usage", { headers })
         if (!res.ok) return { error: `HTTP ${res.status}` }
         const data = await res.json()
-        const windows = Array.isArray(data?.windows)
-          ? data.windows.map((w) => ({
+        const allWindows = data?.providers?.length > 1
+          ? data.providers.flatMap(p => p.windows.map(w => ({ ...w, name: p.provider + " · " + w.name })))
+          : data?.windows
+        const windows = Array.isArray(allWindows)
+          ? allWindows.map((w) => ({
               name: String(w?.name || w?.kind || "Usage"),
               used: typeof w?.used_percent === "number" && Number.isFinite(w.used_percent) ? w.used_percent : null,
               ...(typeof w?.resets_at === "number" && w.resets_at > 0 ? { resetsAt: w.resets_at } : {}),
@@ -816,10 +827,10 @@ export const PotatocatPlugin = async (input) => {
         },
         {
           key: "compress_zstd",
-          label: "zstd uplink compression",
-          description: "Compress uplink requests with zstd over WebSocket binary frames or HTTP",
-          labels: { zh: "zstd 上行压缩" },
-          descriptions: { zh: "使用 zstd 压缩发往土豆喵的上行请求（WS 二进制帧与 HTTP 均生效）" },
+          label: "zstd compression",
+          description: "Compress requests and negotiate compressed WebSocket responses",
+          labels: { zh: "zstd 双向压缩" },
+          descriptions: { zh: "压缩上行请求，并协商 WebSocket 下行压缩" },
           default: true,
         },
         {
@@ -895,11 +906,15 @@ export const PotatocatPlugin = async (input) => {
             }
 
             const sessionKey =
-              reqHeaders.get("x-potatocat-session") ||
+              ["x-potatocat-session", "x-magpie-session", "x-session-id", "session_id"]
+                .map(name => reqHeaders.get(name)?.trim()).find(Boolean) ||
               String(parsedBody.prompt_cache_key || "").trim() ||
               "default"
             const model = String(parsedBody.model || "claude-opus-4-6")
-            const stateKey = `${baseUrl}::${sessionKey}::${model}`
+            const authorization = reqHeaders.get("authorization") || ""
+            const apiKey = reqHeaders.get("x-api-key") || ""
+            const identity = sha256(JSON.stringify([authorization, apiKey]))
+            const stateKey = JSON.stringify([baseUrl, identity, sessionKey, model])
 
             const enableWs = optionOf("transport_ws", true)
             const enableZstd = optionOf("compress_zstd", true)
@@ -907,17 +922,24 @@ export const PotatocatPlugin = async (input) => {
             const streamMode = parsedBody.stream !== false
 
             const plan = buildTurnPayload(parsedBody, stateStore.get(stateKey), enableIncremental)
+            if (plan.usedIncremental) {
+              const saved = Buffer.byteLength(bodyText) - Buffer.byteLength(JSON.stringify(plan.payload))
+              if (saved > 0) plan.payload.potatocat_saved_bytes = saved
+            }
             const onCompleted = (completedResponse) => {
-              recordCompletedTurn(stateStore, stateKey, plan.instructionsHash, plan.incomingHashes, completedResponse)
+              if (parsedBody.previous_response_id || !enableIncremental) return
+              recordCompletedTurn(stateStore, stateKey, plan.instructionsHash, plan.incomingHashes, plan.toolsHash, completedResponse)
             }
 
             const tryWs = enableWs && !wsPool.isTemporarilyDisabled(baseUrl)
             if (tryWs) {
               const wsUrl = toWsUrl(baseUrl)
               const wsHeaders = {}
-              if (key) wsHeaders.authorization = "Bearer " + key
+              if (authorization) wsHeaders.authorization = authorization
+              if (apiKey) wsHeaders["x-api-key"] = apiKey
+              if (enableZstd) wsHeaders["x-potatocat-accept-encoding"] = "zstd"
               if (sessionKey) wsHeaders["x-potatocat-session"] = sessionKey
-              const poolKey = `${wsUrl}::${sessionKey}`
+              const poolKey = JSON.stringify([wsUrl, identity, sessionKey, enableZstd])
               try {
                 const entry = await wsPool.acquire(poolKey, wsUrl, wsHeaders)
                 let outcome

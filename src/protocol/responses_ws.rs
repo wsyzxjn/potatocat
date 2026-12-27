@@ -4,27 +4,36 @@ use axum::extract::ws::{Message as WsMessage, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 
-use crate::backend::BackendRegistry;
 use crate::error::GatewayError;
 use crate::ir::CanonicalEvent;
+use crate::metrics;
 use crate::protocol::decode_zstd_json;
 use crate::protocol::responses::{ResponsesFrameEmitter, parse_request_value};
-use crate::store::{DiskResponseStore, StoredResponse, unix_now};
+use crate::server::{AppState, admit};
+use crate::store::DiskResponseStore;
+use tokio::sync::OwnedSemaphorePermit;
 
 pub async fn handle_socket(
     mut socket: WebSocket,
     caller_scope: String,
     session_hint: Option<String>,
-    backends: Arc<BackendRegistry>,
-    store: Arc<DiskResponseStore>,
-    max_body_bytes: usize,
+    state: AppState,
+    compressed: bool,
 ) {
+    let max_body_bytes = state.max_body_bytes;
     while let Some(Ok(frame)) = socket.recv().await {
         if matches!(frame, WsMessage::Close(_)) {
             // Tungstenite queued the close reply. There is no next read to flush it.
             let _ = socket.flush().await;
             break;
         }
+        let permit = match admit(&state.parsing) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = send_error(&mut socket, 503, "server_busy", &e.to_string()).await;
+                continue;
+            }
+        };
         let Some(root) = decode_command(&mut socket, frame, max_body_bytes).await else {
             continue;
         };
@@ -32,7 +41,14 @@ pub async fn handle_socket(
         match frame_type {
             "response.create" => {
                 if root.get("generate").and_then(Value::as_bool) == Some(false) {
-                    handle_warmup(&mut socket, &root, &caller_scope, &store).await;
+                    handle_warmup(
+                        &mut socket,
+                        root,
+                        caller_scope.clone(),
+                        state.store.clone(),
+                        compressed,
+                    )
+                    .await;
                     continue;
                 }
                 handle_create(
@@ -40,9 +56,9 @@ pub async fn handle_socket(
                     root,
                     &caller_scope,
                     session_hint.clone(),
-                    &backends,
-                    &store,
-                    max_body_bytes,
+                    &state,
+                    permit,
+                    compressed,
                 )
                 .await;
             }
@@ -73,9 +89,19 @@ async fn decode_command(socket: &mut WebSocket, frame: WsMessage, limit: usize) 
         WsMessage::Text(text) if text.len() > limit => Err(GatewayError::PayloadTooLarge(format!(
             "frame exceeds {limit} bytes"
         ))),
-        WsMessage::Text(text) => serde_json::from_str(&text)
-            .map_err(|err| GatewayError::BadRequest(format!("invalid JSON: {err}"))),
+        WsMessage::Text(text) => {
+            metrics::INPUT_WIRE_BYTES.add(text.len() as u64);
+            metrics::INPUT_BYTES.add(text.len() as u64);
+            tokio::task::spawn_blocking(move || {
+                serde_json::from_str(&text)
+                    .map_err(|err| GatewayError::BadRequest(format!("invalid JSON: {err}")))
+            })
+            .await
+            .map_err(|e| GatewayError::Internal(e.to_string()))
+            .and_then(|r| r)
+        }
         WsMessage::Binary(bytes) => {
+            metrics::INPUT_WIRE_BYTES.add(bytes.len() as u64);
             tokio::task::spawn_blocking(move || decode_zstd_json(&bytes, limit))
                 .await
                 .map_err(|err| GatewayError::Internal(format!("ws decode task failed: {err}")))
@@ -152,55 +178,72 @@ async fn while_active<T>(
     }
 }
 
+async fn send_frame(
+    socket: &mut WebSocket,
+    payload: Value,
+    compressed: bool,
+) -> Result<(), axum::Error> {
+    let text = payload.to_string();
+    metrics::OUTPUT_BYTES.add(text.len() as u64);
+    if compressed
+        && text.len() >= 512
+        && let Ok(data) = zstd::bulk::compress(text.as_bytes(), 1)
+        && data.len() < text.len()
+    {
+        metrics::OUTPUT_WIRE_BYTES.add(data.len() as u64);
+        return socket.send(WsMessage::Binary(data.into())).await;
+    }
+    metrics::OUTPUT_WIRE_BYTES.add(text.len() as u64);
+    socket.send(WsMessage::Text(text.into())).await
+}
+
 async fn handle_warmup(
     socket: &mut WebSocket,
-    root: &Value,
-    caller_scope: &str,
-    store: &DiskResponseStore,
+    root: Value,
+    scope: String,
+    store: Arc<DiskResponseStore>,
+    compressed: bool,
 ) {
-    let model = root
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("claude-opus-4-6")
-        .to_string();
-    let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
-    let created_at = unix_now();
-    let instructions = root
-        .get("instructions")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let record = StoredResponse {
-        id: response_id.clone(),
-        parent_id: None,
-        model: model.clone(),
-        created_at,
-        instructions,
-        system: Vec::new(),
-        messages: Vec::new(),
+    let disk = store.clone();
+    let result = tokio::task::spawn_blocking(move || parse_request_value(root, scope, None, &disk))
+        .await
+        .map_err(|e| GatewayError::Internal(e.to_string()))
+        .and_then(|r| r);
+    let mut ctx = match result {
+        Ok((_, ctx)) => ctx,
+        Err(e) => {
+            let _ = send_error(
+                socket,
+                e.status_code().as_u16(),
+                e.error_code().unwrap_or(e.error_type()),
+                &e.to_string(),
+            )
+            .await;
+            return;
+        }
     };
-    let _ = store.put(caller_scope, &record);
-    let resp = json!({
-        "id": response_id,
-        "object": "response",
-        "created_at": created_at,
-        "status": "completed",
-        "model": model,
-        "output": []
-    });
-    let _ = socket
-        .send(WsMessage::Text(
-            json!({"type": "response.created", "sequence_number": 0, "response": resp})
-                .to_string()
-                .into(),
-        ))
+    if !ctx.should_store {
+        let _ = send_error(
+            socket,
+            400,
+            "invalid_request_error",
+            "generate:false requires response storage",
+        )
         .await;
-    let _ = socket
-        .send(WsMessage::Text(
-            json!({"type": "response.completed", "sequence_number": 1, "response": resp})
-                .to_string()
-                .into(),
-        ))
-        .await;
+        return;
+    }
+    ctx.warmup = true;
+    let mut emitter = ResponsesFrameEmitter::new(ctx, store);
+    for (_, payload) in emitter.start_frames() {
+        if send_frame(socket, payload, compressed).await.is_err() {
+            return;
+        }
+    }
+    for (_, payload) in emitter.finish_async().await {
+        if send_frame(socket, payload, compressed).await.is_err() {
+            return;
+        }
+    }
 }
 
 async fn handle_create(
@@ -208,24 +251,21 @@ async fn handle_create(
     root: Value,
     caller_scope: &str,
     session_hint: Option<String>,
-    backends: &Arc<BackendRegistry>,
-    store: &Arc<DiskResponseStore>,
-    max_body_bytes: usize,
+    state: &AppState,
+    permit: OwnedSemaphorePermit,
+    compressed: bool,
 ) {
-    let scope_owned = caller_scope.to_string();
-    let store_ref = store.clone();
-    let prepare = async move {
-        let (mut canonical, ctx) = tokio::task::spawn_blocking(move || {
-            parse_request_value(root, scope_owned, session_hint, &store_ref)
-        })
-        .await
-        .map_err(|err| GatewayError::Internal(format!("parse task failed: {err}")))??;
-        canonical.stream = true;
-        let backend = backends.resolve(&canonical.model)?;
-        let events = backend.invoke(canonical).await?;
-        Ok::<_, GatewayError>((events, ctx))
-    };
-    let (mut events, ctx) = match while_active(socket, max_body_bytes, prepare).await {
+    let max_body_bytes = state.max_body_bytes;
+    let store = &state.store;
+    let prepare = super::responses::prepare(
+        root,
+        caller_scope.into(),
+        session_hint,
+        store.clone(),
+        &state.backends,
+        permit,
+    );
+    let (mut events, ctx, _) = match while_active(socket, max_body_bytes, prepare).await {
         Some(Ok(pair)) => pair,
         Some(Err(err)) => {
             let _ = send_error(
@@ -242,11 +282,7 @@ async fn handle_create(
 
     let mut emitter = ResponsesFrameEmitter::new(ctx, store.clone());
     for (_, payload) in emitter.start_frames() {
-        if socket
-            .send(WsMessage::Text(payload.to_string().into()))
-            .await
-            .is_err()
-        {
+        if send_frame(socket, payload, compressed).await.is_err() {
             return;
         }
     }
@@ -259,11 +295,7 @@ async fn handle_create(
         };
         let failed = matches!(ev, CanonicalEvent::Error { .. });
         for (_, payload) in emitter.push_event(ev) {
-            if socket
-                .send(WsMessage::Text(payload.to_string().into()))
-                .await
-                .is_err()
-            {
+            if send_frame(socket, payload, compressed).await.is_err() {
                 return;
             }
         }
@@ -272,11 +304,9 @@ async fn handle_create(
         }
     }
 
-    let (tail, _) = emitter.finish_async().await;
+    let tail = emitter.finish_async().await;
     for (_, payload) in tail {
-        let _ = socket
-            .send(WsMessage::Text(payload.to_string().into()))
-            .await;
+        let _ = send_frame(socket, payload, compressed).await;
     }
 }
 
@@ -295,7 +325,5 @@ async fn send_error(
             "message": message
         }
     });
-    socket
-        .send(WsMessage::Text(payload.to_string().into()))
-        .await
+    send_frame(socket, payload, false).await
 }

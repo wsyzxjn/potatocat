@@ -24,6 +24,8 @@ use crate::backend::claude_code::transcript::{TranscriptRow, TranscriptTail, nor
 use crate::config::ClaudeCodeConfig;
 use crate::error::GatewayError;
 use crate::ir::{CanonicalEvent, ContentBlock, Message, Role, StopReason, ToolDef, Usage};
+use crate::ir::{CanonicalRequest, ToolChoice};
+use crate::metrics;
 
 const USER_MARK: &str = "[user message]\n";
 const MAX_SCREEN_BYTES: usize = 128 * 1024;
@@ -64,9 +66,9 @@ pub struct PendingToolCall {
 
 pub struct ClaudeSession {
     _slot: OwnedSemaphorePermit,
+    _registration: metrics::ChildRegistration,
     pub session_id: String,
     pub model: String,
-    pub effort: Option<String>,
     pub system_hash: [u8; 32],
     pub tools: Vec<ToolDef>,
     pub last_used: Instant,
@@ -81,7 +83,7 @@ pub struct ClaudeSession {
     tap: Option<TapHandle>,
     transcript: TranscriptTail,
     buffered_rows: VecDeque<TranscriptRow>,
-    mcp_rx: mpsc::UnboundedReceiver<PendingToolCall>,
+    mcp_rx: mpsc::Receiver<PendingToolCall>,
     // An announced tool may not reach MCP until the previous callback is answered.
     pending_tools: HashMap<String, Option<oneshot::Sender<McpCallbackResponse>>>,
     mcp_task: tokio::task::JoinHandle<()>,
@@ -90,6 +92,11 @@ pub struct ClaudeSession {
     busy: bool,
     auto_trust: bool,
     turn_timeout: Duration,
+    pub last_response: Option<String>,
+    pub settings: [u8; 32],
+    pub delta: bool,
+    pub failed: bool,
+    paste_delay: Duration,
     delivered_messages: usize,
     history_hash: [u8; 32],
     reply: ReplyDigest,
@@ -111,10 +118,104 @@ pub fn hash_system_prompts(system: &[String]) -> [u8; 32] {
 }
 
 // Hash the canonical input directly, without retaining a copy of the conversation.
-fn history_hash(messages: &[Message]) -> [u8; 32] {
+fn history_hash(mut hash: [u8; 32], messages: &[Message]) -> [u8; 32] {
+    for msg in messages {
+        if msg.role == Role::Assistant {
+            let mut reply = ReplyDigest::default();
+            for block in &msg.content {
+                match block {
+                    ContentBlock::Text { text } => reply.text.update(text),
+                    ContentBlock::ToolUse { id, name, input } => reply.tool(id, name, input),
+                    _ => {}
+                }
+            }
+            hash = reply.append(hash);
+        } else {
+            let mut h = Sha256::new();
+            h.update(hash);
+            serde_json::to_writer(&mut h, msg).expect("serializable IR");
+            hash = h.finalize().into();
+        }
+    }
+    hash
+}
+
+fn generation_body(req: &CanonicalRequest, builtins: bool) -> serde_json::Map<String, Value> {
+    let mut body = serde_json::Map::new();
+    let opts = &req.options;
+    if !opts.stop_sequences.is_empty() {
+        body.insert("stop_sequences".into(), json!(opts.stop_sequences));
+    }
+    let mut choice = match &opts.tool_choice {
+        ToolChoice::Named(name) => json!({"type":"tool","name":format!("{MCP_TOOL_PREFIX}{name}")}),
+        ToolChoice::Required => json!({"type":"any"}),
+        ToolChoice::Auto if opts.serial_tools && (builtins || !req.tools.is_empty()) => {
+            json!({"type":"auto"})
+        }
+        _ => Value::Null,
+    };
+    if !choice.is_null() {
+        if opts.serial_tools {
+            choice["disable_parallel_tool_use"] = json!(true);
+        }
+        body.insert("tool_choice".into(), choice);
+    }
+    if let Some(schema) = &opts.output_schema {
+        let mut output = json!({"format":{"type":"json_schema","schema":schema}});
+        if let Some(effort) = &req.effort {
+            output["effort"] = json!(effort);
+        }
+        body.insert("output_config".into(), output);
+    }
+    body
+}
+
+pub fn settings(req: &CanonicalRequest) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    serde_json::to_writer(&mut hasher, messages).expect("serializable IR");
+    serde_json::to_writer(
+        &mut hasher,
+        &(
+            &req.effort,
+            req.max_tokens,
+            &req.options.tool_choice,
+            req.options.serial_tools,
+            &req.options.stop_sequences,
+            &req.options.output_schema,
+        ),
+    )
+    .unwrap();
     hasher.finalize().into()
+}
+
+#[derive(Clone)]
+pub struct ResumePoint {
+    id: String,
+    system: [u8; 32],
+    hash: [u8; 32],
+    count: usize,
+    reply: ReplyDigest,
+}
+impl ResumePoint {
+    pub fn matches(&self, req: &CanonicalRequest) -> bool {
+        self.system == hash_system_prompts(&req.system)
+            && matches_history(self.count, self.hash, &self.reply, &req.messages)
+    }
+}
+
+fn matches_history(
+    count: usize,
+    hash: [u8; 32],
+    reply: &ReplyDigest,
+    messages: &[Message],
+) -> bool {
+    let Some((prefix, rest)) = messages.split_at_checked(count) else {
+        return false;
+    };
+    let replies = rest
+        .iter()
+        .take_while(|m| m.role == Role::Assistant)
+        .count();
+    rest.len() > replies && history_hash([0; 32], prefix) == hash && reply.matches(&rest[..replies])
 }
 
 // Clients may omit thinking or split the same assistant text into different chunks.
@@ -125,6 +226,14 @@ struct ReplyDigest {
 }
 
 impl ReplyDigest {
+    fn append(&self, hash: [u8; 32]) -> [u8; 32] {
+        let mut h = Sha256::new();
+        h.update(hash);
+        h.update(self.text.clone().finalize());
+        h.update(self.tools.clone().finalize());
+        h.finalize().into()
+    }
+
     fn tool(&mut self, id: &str, name: &str, input: &Value) {
         serde_json::to_writer(&mut self.tools, &(id, name, input)).expect("serializable tool");
     }
@@ -173,13 +282,18 @@ impl ClaudeSession {
     pub async fn spawn(
         cfg: &ClaudeCodeConfig,
         model: &str,
-        effort: Option<&str>,
-        system: &[String],
-        tools: &[ToolDef],
+        request: Option<&CanonicalRequest>,
+        resume: Option<&ResumePoint>,
         tap_proxy: Option<&TapProxy>,
         slot: OwnedSemaphorePermit,
     ) -> Result<Self, GatewayError> {
-        let session_id = uuid::Uuid::new_v4().to_string();
+        let start = Instant::now();
+        let effort = request.and_then(|r| r.effort.as_deref());
+        let system = request.map_or(&[][..], |r| r.system.as_slice());
+        let tools = request.map_or(&[][..], |r| r.tools.as_slice());
+        let session_id = resume
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let run_dir = tempfile::Builder::new()
             .prefix("potatocat-run-")
             .permissions(fs::Permissions::from_mode(0o700))
@@ -193,7 +307,7 @@ impl ClaudeSession {
             (None, Vec::new())
         };
 
-        let (mcp_tx, mcp_rx) = mpsc::unbounded_channel::<PendingToolCall>();
+        let (mcp_tx, mcp_rx) = mpsc::channel::<PendingToolCall>(16);
         let socket_path = run_dir.path().join("mcp.sock");
         let listener = UnixListener::bind(&socket_path)
             .map_err(|err| GatewayError::Internal(format!("bind mcp socket: {err}")))?;
@@ -202,7 +316,9 @@ impl ClaudeSession {
         let mut args = vec!["--model".to_string(), model.to_string()];
         let mut allowed_tools = Vec::new();
 
-        if !cfg.builtin_tools.is_empty() {
+        let builtins = !cfg.builtin_tools.is_empty()
+            && request.is_none_or(|r| r.options.tool_choice == ToolChoice::Auto);
+        if builtins {
             let joined = cfg.builtin_tools.join(",");
             args.push("--tools".to_string());
             args.push(joined);
@@ -270,7 +386,14 @@ impl ClaudeSession {
             args.push(eff.to_string());
         }
 
-        args.push("--session-id".to_string());
+        args.push(
+            if resume.is_some() {
+                "--resume"
+            } else {
+                "--session-id"
+            }
+            .to_string(),
+        );
         args.push(session_id.clone());
 
         if !system.is_empty() {
@@ -291,7 +414,23 @@ impl ClaudeSession {
         }
         args.push("--no-chrome".to_string());
 
-        let env = build_claude_env(cfg, &tap_env);
+        let mut extra = tap_env;
+        if let Some(req) = request {
+            if let Some(limit) = req.max_tokens {
+                extra.push(("CLAUDE_CODE_MAX_OUTPUT_TOKENS".into(), limit.to_string()));
+            }
+            let body = generation_body(req, builtins);
+            if !body.is_empty() {
+                let encoded = serde_json::to_string(&body).unwrap();
+                if encoded.len() > 120 * 1024 {
+                    return Err(GatewayError::BadRequest(
+                        "generation options too large for CLI".into(),
+                    ));
+                }
+                extra.push(("CLAUDE_CODE_EXTRA_BODY".into(), encoded));
+            }
+        }
+        let env = build_claude_env(cfg, &extra);
         let config_dir = resolve_claude_config_dir(cfg);
         let projects_dir = config_dir.join("projects");
         let transcript = TranscriptTail::new(projects_dir, session_id.clone());
@@ -314,6 +453,7 @@ impl ClaudeSession {
         let pty_writer = Arc::new(Mutex::new(master));
         let screen = Arc::new(Mutex::new(Vec::<u8>::with_capacity(64 * 1024)));
         let screen_notify = Arc::new(Notify::new());
+        let registration = metrics::ChildRegistration::new(child.id());
         let child_arc = Arc::new(Mutex::new(Some(child)));
         let exited = Arc::new(Mutex::new(None));
         let exit_notify = Arc::new(Notify::new());
@@ -377,9 +517,9 @@ impl ClaudeSession {
 
         let mut session = Self {
             _slot: slot,
+            _registration: registration,
             session_id,
             model: model.to_string(),
-            effort: effort.map(ToOwned::to_owned),
             system_hash: hash_system_prompts(system),
             tools: tools.to_vec(),
             last_used: Instant::now(),
@@ -402,7 +542,12 @@ impl ClaudeSession {
             busy: false,
             auto_trust: cfg.auto_trust,
             turn_timeout: Duration::from_secs(cfg.turn_timeout_secs),
-            delivered_messages: 0,
+            last_response: None,
+            settings: request.map(settings).unwrap_or_default(),
+            delta: false,
+            failed: false,
+            paste_delay: Duration::from_millis(cfg.paste_delay_ms),
+            delivered_messages: resume.map_or(0, |r| r.count),
             history_hash: [0; 32],
             reply: ReplyDigest::default(),
         };
@@ -410,6 +555,11 @@ impl ClaudeSession {
         session
             .wait_ready(Duration::from_secs(cfg.ready_timeout_secs))
             .await?;
+        metrics::PTY_STARTS.inc();
+        metrics::PTY_START_US.elapsed(start);
+        if resume.is_some() {
+            metrics::NATIVE_RESUMES.inc();
+        }
         debug!(session_id = %session.session_id, model = %session.model, "claude PTY session ready");
         Ok(session)
     }
@@ -430,38 +580,27 @@ impl ClaudeSession {
     }
 
     pub fn matches_history(&self, messages: &[Message]) -> bool {
-        let Some((prefix, rest)) = messages.split_at_checked(self.delivered_messages) else {
-            return false;
-        };
-        let replies = rest
-            .iter()
-            .take_while(|m| m.role == Role::Assistant)
-            .count();
-        rest.len() > replies
-            && history_hash(prefix) == self.history_hash
-            && self.reply.matches(&rest[..replies])
+        matches_history(
+            self.delivered_messages,
+            self.history_hash,
+            &self.reply,
+            messages,
+        )
+    }
+
+    pub fn resume_point(&self) -> ResumePoint {
+        ResumePoint {
+            id: self.session_id.clone(),
+            system: self.system_hash,
+            hash: self.history_hash,
+            count: self.delivered_messages,
+            reply: self.reply.clone(),
+        }
     }
 
     pub fn child_rss_bytes(&self) -> Option<u64> {
-        #[cfg(target_os = "linux")]
-        {
-            let pid = self
-                .child
-                .lock()
-                .ok()
-                .and_then(|guard| guard.as_ref().map(|c| c.id()))?;
-            let statm = fs::read_to_string(format!("/proc/{pid}/statm")).ok()?;
-            let rss_pages = statm.split_whitespace().nth(1)?.parse::<u64>().ok()?;
-            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            if page_size <= 0 {
-                return None;
-            }
-            Some(rss_pages.saturating_mul(page_size as u64))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
+        let pid = self.child.lock().ok()?.as_ref()?.id();
+        metrics::rss_bytes(pid)
     }
 
     pub fn has_pending_tool(&self, call_id: &str) -> bool {
@@ -641,7 +780,6 @@ impl ClaudeSession {
                 self.write_pty(b"\r")?;
             } else if plain.contains("❯\u{00a0}") {
                 if self.tools_listed() {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
                     return Ok(());
                 }
                 saw_prompt = true;
@@ -683,10 +821,22 @@ impl ClaudeSession {
     ) -> Result<(), GatewayError> {
         self.last_used = Instant::now();
         self.parked_since = None;
-        let total_messages = messages.len();
-        self.history_hash = history_hash(&messages);
+        let delta = std::mem::take(&mut self.delta);
+        let mut total_messages = messages.len();
+        let seed = if delta {
+            total_messages += self.delivered_messages;
+            if self.reply.matches(&[]) {
+                self.history_hash
+            } else {
+                total_messages += 1;
+                self.reply.append(self.history_hash)
+            }
+        } else {
+            [0; 32]
+        };
+        self.history_hash = history_hash(seed, &messages);
         self.reply = ReplyDigest::default();
-        if self.delivered_messages > 0 {
+        if !delta && self.delivered_messages > 0 {
             let replies = messages[self.delivered_messages..]
                 .iter()
                 .take_while(|m| m.role == Role::Assistant)
@@ -711,9 +861,9 @@ impl ClaudeSession {
             }
             let mut updated_tools = if self.tools != tools {
                 self.tools = tools;
-                self.tools.iter().map(McpTool::from).collect()
+                Some(self.tools.iter().map(McpTool::from).collect())
             } else {
-                Vec::new()
+                None
             };
             for block in results {
                 let ContentBlock::ToolResult {
@@ -935,7 +1085,9 @@ impl ClaudeSession {
         if let Some(exp) = expectation {
             self.wait_paste_shown(&exp).await?;
         }
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        if !self.paste_delay.is_zero() {
+            tokio::time::sleep(self.paste_delay).await;
+        }
 
         for _attempt in 0..4 {
             self.write_pty(b"\r")?;
@@ -959,7 +1111,11 @@ impl ClaudeSession {
                         message: format!("Claude Code exited after paste ({reason})"),
                     });
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::select! {
+                    _ = self.transcript.changed.notified()=>{}
+                    _ = self.screen_notify.notified()=>{}
+                    _ = tokio::time::sleep(Duration::from_millis(30))=>{}
+                }
             }
         }
 
@@ -1020,6 +1176,11 @@ impl ClaudeSession {
         let mut first_tool_at: Option<Instant> = None;
         let mut last_tool_at: Option<Instant> = None;
         let mut tap_events = Vec::new();
+        let mut ready_call = None;
+        let mut final_reason = StopReason::EndTurn;
+        if let Some(tap) = &mut self.tap {
+            tap.begin_turn();
+        }
 
         loop {
             if let Some(ref mut tap) = self.tap {
@@ -1027,6 +1188,11 @@ impl ClaudeSession {
             }
             for ev in tap_events.drain(..) {
                 match &ev {
+                    CanonicalEvent::MessageEnd { stop_reason, usage } => {
+                        final_reason = *stop_reason;
+                        last_usage = usage.clone();
+                        continue;
+                    }
                     CanonicalEvent::UsageUpdate(usage)
                     | CanonicalEvent::MessageStart { usage, .. } => last_usage = usage.clone(),
                     CanonicalEvent::ToolUseComplete { id, .. } => {
@@ -1043,7 +1209,7 @@ impl ClaudeSession {
                 }
             }
 
-            while let Ok(call) = self.mcp_rx.try_recv() {
+            while let Some(call) = ready_call.take().or_else(|| self.mcp_rx.try_recv().ok()) {
                 if let Some(response) = early_results.remove(&call.call_id) {
                     let _ = call.responder.send(response);
                     continue;
@@ -1114,7 +1280,12 @@ impl ClaudeSession {
                         model,
                         content,
                         usage,
+                        truncated,
+                        stop_sequence,
                     } => {
+                        if truncated {
+                            final_reason = StopReason::MaxTokens;
+                        }
                         if usage.input_tokens > 0 || usage.output_tokens > 0 {
                             last_usage = usage.clone();
                         }
@@ -1124,6 +1295,10 @@ impl ClaudeSession {
                             .map(|handle| handle.has_started(&id))
                             .unwrap_or(false);
                         if !streamed_by_tap && !id.is_empty() && model != "<synthetic>" {
+                            if let Some(sequence) = stop_sequence {
+                                let _ = tx.send(CanonicalEvent::StopSequence(sequence)).await;
+                            }
+                            metrics::TRANSCRIPT_MESSAGES.inc();
                             if let Some(ref mut tap) = self.tap {
                                 tap.mark_dropped(&id);
                             }
@@ -1195,6 +1370,7 @@ impl ClaudeSession {
                     }
                     TranscriptRow::ApiError { status, message } => {
                         self.busy = false;
+                        self.failed = true;
                         self.last_used = Instant::now();
                         let _ = tx.send(CanonicalEvent::Error { status, message }).await;
                         return Ok(());
@@ -1202,32 +1378,41 @@ impl ClaudeSession {
                     TranscriptRow::TurnDone => {
                         if let Some(ref mut tap) = self.tap {
                             let settle_until = Instant::now() + Duration::from_millis(600);
-                            while tap.is_streaming(false) && Instant::now() < settle_until {
-                                let remaining =
-                                    settle_until.saturating_duration_since(Instant::now());
-                                match tokio::time::timeout(remaining, tap.recv_next()).await {
-                                    Ok(Some(events)) => {
-                                        for ev in events {
-                                            if let CanonicalEvent::UsageUpdate(usage) = &ev {
-                                                last_usage = usage.clone();
-                                            }
-                                            self.reply.record(&ev);
-                                            let _ = tx.send(ev).await;
-                                        }
+                            loop {
+                                let mut batch = tap.drain_events();
+                                if batch.is_empty() {
+                                    if !tap.is_streaming(false) || Instant::now() >= settle_until {
+                                        break;
                                     }
-                                    _ => break,
+                                    let remaining =
+                                        settle_until.saturating_duration_since(Instant::now());
+                                    match tokio::time::timeout(remaining, tap.recv_next()).await {
+                                        Ok(Some(events)) => batch = events,
+                                        _ => break,
+                                    }
                                 }
-                            }
-                            for ev in tap.drain_events() {
-                                self.reply.record(&ev);
-                                let _ = tx.send(ev).await;
+                                for ev in batch {
+                                    match &ev {
+                                        CanonicalEvent::MessageEnd { stop_reason, usage } => {
+                                            last_usage = usage.clone();
+                                            final_reason = *stop_reason;
+                                            continue;
+                                        }
+                                        CanonicalEvent::UsageUpdate(usage) => {
+                                            last_usage = usage.clone()
+                                        }
+                                        _ => {}
+                                    }
+                                    self.reply.record(&ev);
+                                    let _ = tx.send(ev).await;
+                                }
                             }
                         }
                         self.busy = false;
                         self.last_used = Instant::now();
                         let _ = tx
                             .send(CanonicalEvent::MessageEnd {
-                                stop_reason: StopReason::EndTurn,
+                                stop_reason: final_reason,
                                 usage: last_usage,
                             })
                             .await;
@@ -1246,6 +1431,8 @@ impl ClaudeSession {
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                self.failed = true;
+                self.interrupt_turn();
                 let _ = tx
                     .send(CanonicalEvent::Error {
                         status: 504,
@@ -1259,8 +1446,10 @@ impl ClaudeSession {
                 events = async { self.tap.as_mut().unwrap().recv_next().await }, if self.tap.is_some() => {
                     tap_events = events.unwrap_or_default();
                 }
+                call=self.mcp_rx.recv()=>ready_call=call,
                 _ = self.exit_notify.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(35)) => {}
+                _ = self.transcript.changed.notified()=>{}
+                _ = tokio::time::sleep(Duration::from_millis(if first_tool_at.is_some(){35}else{250})) => {}
             }
         }
     }
@@ -1279,7 +1468,7 @@ impl Drop for ClaudeSession {
     }
 }
 
-async fn run_mcp_socket_server(listener: UnixListener, tx: mpsc::UnboundedSender<PendingToolCall>) {
+async fn run_mcp_socket_server(listener: UnixListener, tx: mpsc::Sender<PendingToolCall>) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             break;
@@ -1289,7 +1478,15 @@ async fn run_mcp_socket_server(listener: UnixListener, tx: mpsc::UnboundedSender
             let (reader, mut writer) = stream.into_split();
             let mut buf_reader = BufReader::new(reader);
             let mut line = String::new();
-            if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            use tokio::io::AsyncReadExt;
+            if (&mut buf_reader)
+                .take(16 * 1024 * 1024)
+                .read_line(&mut line)
+                .await
+                .unwrap_or(0)
+                == 0
+                || !line.ends_with('\n')
+            {
                 return;
             }
             let Ok(req) = serde_json::from_str::<McpCallbackRequest>(line.trim()) else {
@@ -1303,6 +1500,7 @@ async fn run_mcp_socket_server(listener: UnixListener, tx: mpsc::UnboundedSender
                     arguments: req.arguments,
                     responder: resp_tx,
                 })
+                .await
                 .is_err()
             {
                 return;
@@ -1312,7 +1510,7 @@ async fn run_mcp_socket_server(listener: UnixListener, tx: mpsc::UnboundedSender
                 Err(_) => McpCallbackResponse {
                     content: json!([{"type": "text", "text": "tool execution canceled"}]),
                     is_error: true,
-                    tools: Vec::new(),
+                    tools: None,
                 },
             };
             if let Ok(mut encoded) = serde_json::to_string(&response) {
@@ -1826,5 +2024,42 @@ mod tests {
             }
         }
         assert_eq!(text2, "reply-2:ping-two");
+    }
+
+    #[tokio::test]
+    async fn evicted_native_session_resumes_only_for_verified_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = fake_config(&tmp);
+        cfg.native_resume = true;
+        let backend = ClaudeCodeBackend::init(cfg, tmp.path());
+        let store = mock_store(&tmp);
+        let mut parent = None::<String>;
+        for (key, expected) in [
+            ("main", "reply-1:one"),
+            ("side", "reply-1:other"),
+            ("main", "reply-2:two"),
+        ] {
+            let input = if key == "side" {
+                "other"
+            } else if parent.is_some() {
+                "two"
+            } else {
+                "one"
+            };
+            let (req,ctx)=responses::parse_request_value(json!({
+                "model":"claude-test","input":input,"previous_response_id":if key=="side"{None}else{parent.as_ref()}
+            }),"caller".into(),Some(key.into()),&store).unwrap();
+            if key == "main" {
+                parent = Some(ctx.response_id.clone());
+            }
+            let events = backend.invoke(req).await.unwrap();
+            let res = responses::render_json(ctx, store.clone(), events)
+                .await
+                .unwrap();
+            let body: Value =
+                serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 8192).await.unwrap())
+                    .unwrap();
+            assert_eq!(body["output"][0]["content"][0]["text"], expected);
+        }
     }
 }

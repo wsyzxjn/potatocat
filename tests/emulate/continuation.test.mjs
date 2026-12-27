@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { once } from "node:events"
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
 import { createServer as tcpServer } from "node:net"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
@@ -38,20 +38,34 @@ function rules(turns) {
   })).concat({ id: "finish", match: { hasToolResult: true }, reply: [{ type: "text", text: "done" }] })
 }
 
-async function gateway(t, dir, apiPort) {
+async function gateway(t, dir, apiPort, opts = {}) {
   const listener = tcpServer().listen(0, "127.0.0.1")
   await once(listener, "listening")
   const addr = "127.0.0.1:" + listener.address().port
   await new Promise(resolve => listener.close(resolve))
   const binary = resolve(import.meta.dirname, "../fixtures/claude.py")
   const config = join(dir, "gateway.toml")
-  await writeFile(join(dir, "emulate-port"), String(apiPort))
+  if (opts.accounts) {
+    opts.claude = []
+    for (const [name, used] of opts.accounts) {
+      const accountDir = join(dir, name)
+      const state = join(dir, "accounts", name)
+      await mkdir(accountDir)
+      await mkdir(state, { recursive: true })
+      await writeFile(join(state, "claude-usage.json"), JSON.stringify({
+        provider: "claude-code", updated_at: Math.floor(Date.now() / 1000),
+        windows: [{ name: "5h", kind: "five_hour", span_secs: 18000, used_percent: used, resets_at: Math.floor(Date.now() / 1000) + 3600 }],
+      }))
+      opts.claude.push("[[claude_code.accounts]]", "name=" + JSON.stringify(name), "config_dir=" + JSON.stringify(accountDir))
+    }
+  }
+  if (apiPort) await writeFile(join(dir, "emulate-port"), String(apiPort))
   await writeFile(config, [
-    "[server]", "listen=" + JSON.stringify(addr),
+    "[server]", "listen=" + JSON.stringify(addr), "api_keys=" + JSON.stringify(opts.keys ?? []),
     "[store]", "state_dir=" + JSON.stringify(dir),
     "[claude_code]", "config_dir=" + JSON.stringify(dir), "binary=" + JSON.stringify(binary),
     "max_concurrent=1", "ready_timeout_secs=5", "turn_timeout_secs=10",
-    "enable_tap=false", "auto_discover_models=false", 'warmup_mode="off"',
+    "enable_tap=false", "auto_discover_models=false", 'warmup_mode="off"', ...(opts.claude ?? []),
   ].join("\n"))
   const meta = JSON.parse(execFileSync("cargo", ["metadata", "--offline", "--locked", "--no-deps", "--format-version=1"]))
   const child = spawn(join(meta.target_directory, "debug/potatocat"), ["serve", "--config", config], {
@@ -97,17 +111,19 @@ async function replay(t, turns, incremental) {
   const loader = await plugin.auth.loader(async () => ({ type: "api", metadata: { baseUrl: url } }))
   const frames = []
   const completed = []
+  let compressedDownlink = 0
   const send = WebSocket.prototype.send
   t.mock.method(WebSocket.prototype, "send", function (data) {
     if (!sockets.has(this)) {
       sockets.add(this)
       this.addEventListener("message", ({ data }) => {
-        const event = JSON.parse(data)
+        if (typeof data !== "string") compressedDownlink++
+        const event = JSON.parse(typeof data === "string" ? data : zstdDecompressSync(Buffer.from(data)))
         if (event.type === "response.completed") completed.push(event.response)
       })
     }
     const frame = JSON.parse(typeof data === "string" ? data : zstdDecompressSync(data))
-    frames.push({ parent: frame.previous_response_id, count: frame.input.length, compressed: typeof data !== "string" })
+    frames.push({ reused: frame.potatocat_reuse_tools, tools: frame.tools, parent: frame.previous_response_id, count: frame.input.length, compressed: typeof data !== "string" })
     return send.call(this, data)
   })
   const instructions = profile.initialInstructions.map((size, i) => sized("initial-" + i, size))
@@ -142,6 +158,12 @@ async function replay(t, turns, incremental) {
     assert.equal(result.status, "completed")
     assert.equal(frames.length, i + 1, "unexpected fallback or retry")
     assert.equal(frames[i].parent, incremental ? parent : undefined)
+    if (i && incremental) {
+      assert.equal(frames[i].reused, true)
+      assert.equal(frames[i].tools, undefined)
+    } else {
+      assert.deepEqual(frames[i].tools, [tool])
+    }
     assert.equal(frames[i].count, incremental && i ? outputs.length + 1 : history.length)
     assert.equal(received.length, i + 1)
     const request = received[i]
@@ -165,7 +187,143 @@ async function replay(t, turns, incremental) {
   const transcripts = await readdir(join(dir, "projects/fake"))
   assert.equal(transcripts.length, 1, "more than one Claude session")
   assert.equal(sockets.size, 1)
+  assert.ok(compressedDownlink > 0)
+  const { counters } = await fetch(url + "/metrics").then(r => r.json())
+  assert.equal(counters.delta_hits, incremental ? turns.length : 0)
+  assert.equal(counters.history_loads, 0)
+  assert.equal(counters.pty_starts, 1)
+  assert.equal(counters.pty_reuses, turns.length)
+  if (incremental) assert.ok(counters.saved_input_bytes > 0)
   assert.ok(frames.some(frame => frame.compressed), "zstd was never used")
   assert.equal(completed.at(-1).output.at(-1).content[0].text, "done")
   t.diagnostic(received.length + " requests, " + callCount + " calls, one PTY, one WebSocket")
 }
+
+async function fixture(t, opts = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "pc-"))
+  const url = await gateway(t, dir, undefined, opts).finally(() =>
+    t.after(() => rm(dir, { recursive: true, force: true })))
+  const post = (body, headers = {}) => fetch(url + "/v1/responses", {
+    method: "POST", headers, body: JSON.stringify({ model, ...body }),
+    signal: AbortSignal.timeout(10000),
+  })
+  return { dir, url, post }
+}
+
+test("explicit missing parent preserves errors on HTTP and WS", async t => {
+  const { url } = await fixture(t)
+  for (const ws of [true, false]) {
+    const plugin = await PotatocatPlugin({ magpie: { option: (_, k) => k === "transport_ws" ? ws : undefined } })
+    const loader = await plugin.auth.loader(async () => ({ type: "api", metadata: { baseUrl: url } }))
+    const r = await loader.fetch(url + "/v1/responses", {
+      method: "POST", body: JSON.stringify({ model, previous_response_id: "resp_missing", input: "next" }),
+      signal: AbortSignal.timeout(5000),
+    })
+    assert.equal(r.status, 400)
+    assert.equal((await r.json()).error.code, "previous_response_not_found")
+  }
+})
+
+test("separate auth scopes, headers and cache eviction", async t => {
+  const { url } = await fixture(t, { keys: ["left", "right"] })
+  const plugin = await PotatocatPlugin({})
+  let key = "left"
+  const loader = await plugin.auth.loader(async () => ({ type: "api", key, metadata: { baseUrl: url } }))
+  const endpoint = url + "/v1/responses"
+  const call = async (input, session) => {
+    const r = await loader.fetch(endpoint, {
+      method: "POST", headers: { "x-magpie-session": session },
+      body: JSON.stringify({ model, stream: false, input }), signal: AbortSignal.timeout(10000),
+    })
+    assert.equal(r.status, 200)
+    return r.json()
+  }
+  const stored = (id, method) => fetch(endpoint + "/" + id, { method, headers: { "x-api-key": key } })
+  const input = [message("user", "begin")]
+  const first = await call(input, "one")
+  assert.deepEqual(await (await stored(first.id, "GET")).json(), first)
+  key = "right"
+  assert.equal((await stored(first.id, "GET")).status, 404)
+  assert.equal((await stored(first.id, "DELETE")).status, 404)
+  input.push(...first.output, message("user", "continue"))
+  const right = await call(input, "one")
+  assert.equal(right.previous_response_id, null)
+  assert.equal((await stored(right.id, "GET")).status, 200)
+  const next = [...input, ...right.output, message("user", "next")]
+  assert.equal((await call(next, "two")).previous_response_id, null)
+  assert.equal((await (await stored(right.id, "DELETE")).json()).deleted, true)
+  assert.equal((await stored(right.id, "GET")).status, 404)
+  // Only an automatically synthesized parent may fall back to the original input.
+  assert.equal((await call(next, "one")).previous_response_id, null)
+})
+
+test("warmup stores parent and input before a subsequent turn", async t => {
+  const { url, post } = await fixture(t)
+  const first = await (await post({ input: "original" })).json()
+  const ws = new WebSocket(url.replace("http:", "ws:") + "/v1/responses")
+  t.after(() => ws.close())
+  await once(ws, "open")
+  const done = new Promise((resolve, reject) => {
+    ws.onmessage = ({ data }) => {
+      const event = JSON.parse(data)
+      if (event.type === "error" || event.type === "response.failed") reject(Error(data))
+      if (event.type === "response.completed") resolve(event.response)
+    }
+  })
+  ws.send(JSON.stringify({ type: "response.create", generate: false, model,
+    previous_response_id: first.id, input: "queued" }))
+  const warm = await done
+  assert.equal(warm.previous_response_id, first.id)
+  assert.deepEqual(warm.output, [])
+  const result = await (await post({ previous_response_id: warm.id, input: "last", instructions: "restart" })).json()
+  assert.match(result.output[0].content[0].text, /original[\s\S]*queued[\s\S]*last/)
+})
+
+test("hot delta, full history verification, branch, tool disabling and gzip stream", async t => {
+  const { url, post } = await fixture(t)
+  const first = await (await post({ input: "start", tools: [tool], tool_choice: "none" })).json()
+  assert.equal(first.output[0].type, "message")
+  const second = await (await post({ input: "new", previous_response_id: first.id, tool_choice: "none" })).json()
+  const full = [message("user", "start"), ...first.output, message("user", "new"), ...second.output, message("user", "third")]
+  const third = await (await post({ input: full, tool_choice: "none" }, { "x-session-id": first.id })).json()
+  assert.match(third.output[0].content[0].text, /^reply-3:third$/)
+  const branch = await post({ input: "branch", previous_response_id: first.id, stream: true }, { "accept-encoding": "gzip" })
+  assert.equal(branch.headers.get("content-encoding"), "gzip")
+  const stream = await branch.text()
+  assert.match(stream, /event: response.completed/)
+  assert.match(stream, /branch/)
+  assert.doesNotMatch(stream, /third/)
+  const { counters } = await fetch(url + "/metrics").then(r => r.json())
+  assert.equal(counters.delta_hits, 1)
+  assert.equal(counters.history_loads, 1)
+})
+
+test("account routing honors quota, shared capacity and parked tools", async t => {
+  const { url, post, dir } = await fixture(t, { accounts: [["high", 95], ["low", 10], ["zero", 100]] })
+  const usage = await fetch(url + "/v1/usage").then(r => r.json())
+  assert.deepEqual(usage.providers.map(p => p.windows[0].used_percent), [95, 10, 100])
+  assert.equal((await fetch(url + "/readyz")).status, 200)
+  const turn = await (await post({ input: "begin", tools: [tool] })).json()
+  assert.equal(turn.output[0].type, "function_call")
+  assert.equal((await fetch(url + "/readyz")).status, 503)
+  assert.equal((await post({ input: "side" })).status, 503)
+  const resumed = await post({
+    previous_response_id: turn.id, potatocat_reuse_tools: true,
+    input: [{ type: "function_call_output", call_id: turn.output[0].call_id, output: "result" }],
+  })
+  assert.equal(resumed.status, 200)
+  assert.equal((await resumed.json()).status, "completed")
+  assert.equal((await readdir(join(dir, "low", "projects/fake"))).length, 1)
+  assert.deepEqual(await readdir(join(dir, "high")), [])
+  assert.equal((await fetch(url + "/readyz")).status, 200)
+})
+
+test("equally available accounts rotate within the single global slot", async t => {
+  const { dir, post } = await fixture(t, { accounts: [["first", 10], ["second", 10]] })
+  for (const input of ["one", "two"]) {
+    assert.equal((await (await post({ input })).json()).status, "completed")
+  }
+  for (const name of ["first", "second"]) {
+    assert.equal((await readdir(join(dir, name, "projects/fake"))).length, 1)
+  }
+})

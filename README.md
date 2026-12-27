@@ -8,9 +8,9 @@ Lightweight multi-protocol AI gateway written in Rust, built for low-RAM Linux h
   - OpenAI Responses API (`POST /v1/responses`, `POST /responses`, plus WebSocket upgrade on both paths)
   - OpenAI Chat Completions (`POST /v1/chat/completions`)
   - Anthropic Messages (`POST /v1/messages`)
-  - Discovery, quota usage & health (`GET /v1/models`, `GET /v1/usage`, `GET /health`)
+  - Discovery and operations (`GET /v1/models`, `GET /v1/usage`, `GET /health`, `GET /readyz`, `GET /metrics`)
 - **Low-bandwidth transport**:
-  - Bounded `Content-Encoding: zstd` and `gzip` request decompression across all endpoints
+  - Bounded `Content-Encoding: zstd` and `gzip` request decompression, gzip and zstd response compression for JSON and SSE, and negotiated zstd WebSocket frames
   - Disk-backed `zstd`-compressed `previous_response_id` store (atomic writes, per-key scope isolation, TTL & disk cap pruning, survives restarts with near-zero RAM usage)
 - **Modular backend architecture**:
   - Shared canonical IR (`src/ir.rs`) and `Backend` trait (`src/backend/mod.rs`)
@@ -32,6 +32,22 @@ Initial instructions belong to the Claude Code startup prompt. After the first r
 
 Each WebSocket accepts one active `response.create` at a time. An overlapping create receives an error with status `409` and code `response_in_progress`. To cancel, send `{"type":"response.interrupt"}` as JSON text or a zstd-compressed binary frame. Wait for `response.interrupted` before starting another turn. Disconnecting a streaming HTTP or WebSocket client also cancels its active turn.
 
+### Continuation and storage
+
+Use `GET /v1/responses/{id}` to read a stored result and `DELETE /v1/responses/{id}` to remove it. Both also work under `/responses/{id}`. IDs are scoped to the gateway API key. With authentication off, all clients share one scope. Deletion removes the gateway record only. Descendants that need that ancestor can no longer reconstruct their history. Claude Code manages its own transcripts separately.
+
+On a matching live PTY the latest committed ID skips history loading. The gateway holds up to 64 recent routing entries with at most 16 KiB of instructions each. Larger instructions, cold sessions, edits, settings changes and branches use the normal history checks. Rebuilding a chain is limited to 4096 nodes and `store.max_history_mb` of decoded records. A budget violation returns HTTP 413. A storage failure returns an error or a terminal `response.failed` event. The client must only use a successfully stored ID for subsequent turns.
+
+Send a WebSocket `response.create` with `generate: false` to store input, instructions and tools without generating. It can extend an existing chain. This operation requires storage, so `store: false` with `store_when_false = false` is rejected. Ordinary requests can omit unchanged tools by sending `potatocat_reuse_tools: true` with a parent ID. The plugin handles that extension automatically.
+
+Use `Accept-Encoding: gzip` or `Accept-Encoding: zstd` for HTTP. SSE flushes each event. WebSocket clients may send `x-potatocat-accept-encoding: zstd` during the upgrade. They must then accept both ordinary JSON text frames and individual zstd-compressed JSON binary frames.
+
+### Generation controls
+
+The gateway translates output limits, `stop` or `stop_sequences`, automatic, disabled, required and named tool choice, `parallel_tool_calls: false`, Chat `response_format`, Responses `text.format` and Messages `output_config.format`. Use function tools with JSON Schema. Named selection requires a matching declared function. Chat streaming only emits the extra usage chunk with `stream_options.include_usage: true`. Output truncation reported by the upstream produces `response.incomplete`, Chat `length` or Messages `max_tokens`.
+
+Limits and schema constraints are applied by Claude Code and the selected model through [Claude Code environment variables](https://code.claude.com/docs/en/env-vars). The CLI can cap or adjust token limits and passes extra request fields to some auxiliary calls as well. Schema support and combinations such as forced tools with thinking depend on the upstream. The gateway does not synthesize missing tool calls, validate generated JSON locally or count tokens locally. Changing CLI generation settings may require replay on a fresh PTY.
+
 ## Configuration
 
 From the repository root, copy the example configuration.
@@ -48,8 +64,8 @@ cargo run -- serve --config config.toml
 ```
 
 Key sections:
-- `[server]`: `listen`, `api_keys`, `max_body_mb`
-- `[store]`: `state_dir`, `response_ttl_hours`, `max_disk_mb`, `store_when_false` (keep disk incremental state even when clients send `store: false`)
+- `[server]`: `listen`, `api_keys`, `max_body_mb`, `max_parsing`
+- `[store]`: `state_dir`, `response_ttl_hours`, `max_disk_mb`, `max_history_mb`, `store_when_false` (keep disk incremental state even when clients send `store: false`)
 - `[claude_code]`: `enabled`, `binary`, `config_dir`, `oauth_token`, `workdir`, `max_concurrent`, `idle_ttl_secs`, `park_timeout_secs`, `ready_timeout_secs`, `turn_timeout_secs`, `auto_trust`, `enable_tap`, `auto_discover_models`, `builtin_tools`, `models`, `[claude_code.model_aliases]`
 
 On Linux, `max_session_rss_mb` retires idle Claude processes above the configured RSS threshold (384 MiB by default, `0` disables the check). Sessions waiting for tool results retain their slots until resumed or expired.
@@ -64,6 +80,15 @@ Supported environment overrides:
 - `POTATOCAT_CLAUDE_OAUTH_TOKEN`
 - `POTATOCAT_STATE_DIR`
 - `RUST_LOG` (default `potatocat=info`)
+
+### Runtime and capacity
+
+- `GET /health` reports process liveness. Authenticated `GET /readyz` returns 200 or 503 using store writability, CLI availability, configured directories and session capacity. It does not check the remote login or send a model request. A parked callback may still resume when all slots are occupied.
+- `GET /metrics` returns JSON with current capacity, Linux RSS and process-lifetime counters. Divide `first_delta_us` by `first_deltas` for mean backend time to first text, thinking or tool event. `pty_start_us` and `tls_connect_us` are cumulative. `history_bytes` measures decoded records. `saved_input_bytes` is an estimate reported by the plugin. Output byte counters cover WebSocket response frames and negotiated HTTP compression.
+- `server.max_parsing` bounds concurrent request processing before PTY acquisition. `claude_code.min_available_mb` checks Linux MemAvailable before launching a child. Under pressure the gateway can release an idle PTY and return 503. Set it to 0 to disable this check. These controls do not impose a hard RSS cap on running children.
+- `claude_code.native_resume = true` requires a stable, dedicated `workdir`. The gateway remembers up to 64 retired, non-parked sessions per account in memory. After verifying the history and initial prompt it tries [Claude Code --resume](https://code.claude.com/docs/en/cli-reference). Failed startup falls back to history replay. A gateway restart clears these hints. Use `paste_delay_ms` to add a settling interval if a CLI misses pasted input. The default is zero.
+- Optional `[[claude_code.accounts]]` entries each set a unique `name`, separate `config_dir` and optional `oauth_token`. The list replaces the single account. Keep all accounts under the same trust boundary. The router prioritizes pending callbacks, then available sessions and lower observed utilization. Ties rotate. All accounts share the PTY limit. Each account has independent state and warm-up, so enabling warm-up may spend quota on each account. See [config.example.toml](config.example.toml).
+- The MCP helper caps concurrent calls at 16. Transcript and MCP request lines have a 16 MiB limit. Tap and MCP channels use bounded queues. The upstream proxy pools connections per account and negotiates HTTP/2 or HTTP/1.1.
 
 ## Deployment (Linux systemd)
 
@@ -106,7 +131,7 @@ npm ci --prefix tests/emulate --ignore-scripts --no-audit --no-fund
 npm test --prefix tests/emulate
 ```
 
-The suite starts the real gateway and Magpie plugin on loopback. A simulated Claude Code process handles PTY input and serial MCP callbacks, then sends Anthropic Messages to Emulate. Model discovery, warm-up and the TLS tap are disabled. No provider credentials are required.
+The suite starts the real gateway and Magpie plugin on loopback. It also checks scoped reads and deletes, warm-up input, compressed output, incremental tool schemas, account selection, error propagation, and full-history replay. A simulated Claude Code process handles PTY input and serial MCP callbacks, then sends Anthropic Messages to Emulate. Model discovery, warm-up and the TLS tap are disabled. No provider credentials are required.
 
 The long test reproduces 22 tool-calling rounds from an anonymized size profile, plus one final acknowledgement. It checks the WebSocket deltas, startup prompt, PTY count, tool IDs, results and delivery of each new reminder. A separate full-history test omits reasoning on alternate turns. These tests detect history replay and lost input. They do not measure subscription usage or vendor cache hits.
 

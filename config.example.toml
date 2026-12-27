@@ -2,11 +2,15 @@
 listen = "127.0.0.1:3426"
 api_keys = ["sk-potatocat-change-me"]
 max_body_mb = 64
+# Concurrent body decodes and history loads, independent of PTY slots.
+max_parsing = 2
 
 [store]
 state_dir = "/var/lib/potatocat"
 response_ttl_hours = 24
 max_disk_mb = 2048
+# Total uncompressed bytes across one history reconstruction, in MiB.
+max_history_mb = 64
 store_when_false = true
 
 [claude_code]
@@ -23,6 +27,13 @@ auto_trust = true
 enable_tap = true
 auto_discover_models = true
 max_session_rss_mb = 384
+# Linux MemAvailable threshold for starting a new PTY. 0 disables it.
+min_available_mb = 96
+# Only needed if a CLI version requires extra settling time after paste.
+paste_delay_ms = 0
+# To enable native resume, also set workdir to a stable, dedicated directory.
+# workdir = "/var/lib/potatocat/workspace"
+native_resume = false
 warmup_mode = "off" # "off" | "week" | "all"
 warmup_model = "claude-haiku-4-5"
 builtin_tools = ["WebSearch"]
@@ -32,3 +43,13 @@ builtin_tools = ["WebSearch"]
 
 [claude_code.model_aliases]
 "claude-opus-4-6" = "claude-opus-4-6[1m]"
+
+# Optional. With entries below, only these accounts are scheduled.
+# All accounts share max_concurrent. Each account uses its own quota snapshot.
+# [[claude_code.accounts]]
+# name = "primary"
+# config_dir = "/var/lib/potatocat/primary"
+#
+# [[claude_code.accounts]]
+# name = "secondary"
+# config_dir = "/var/lib/potatocat/secondary"

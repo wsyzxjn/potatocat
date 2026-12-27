@@ -31,11 +31,7 @@ pub fn parse_request_value(
         .to_string();
 
     let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let max_tokens = obj
-        .get("max_completion_tokens")
-        .or_else(|| obj.get("max_tokens"))
-        .and_then(Value::as_u64)
-        .map(|val| val as u32);
+    let (options, max_tokens) = super::options::parse(obj, super::Protocol::Chat)?;
 
     let effort = obj
         .get("reasoning_effort")
@@ -142,7 +138,11 @@ pub fn parse_request_value(
             .map(ToOwned::to_owned)
     });
 
+    options.apply_tools(&mut tools)?;
     Ok(CanonicalRequest {
+        options,
+        response_id: None,
+        reuse_tools: false,
         model,
         stream,
         system,
@@ -155,7 +155,7 @@ pub fn parse_request_value(
     })
 }
 
-pub fn render_stream(model: String, mut events: EventStream) -> Response {
+pub fn render_stream(model: String, mut events: EventStream, include_usage: bool) -> Response {
     super::render_sse(move |tx| async move {
         let mut chat_id = format!("chatcmpl-{}", uuid::Uuid::new_v4().simple());
         let mut actual_model = model;
@@ -323,7 +323,7 @@ pub fn render_stream(model: String, mut events: EventStream) -> Response {
                     let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
                     return;
                 }
-                CanonicalEvent::ThinkingSignature { .. } => {}
+                CanonicalEvent::ThinkingSignature { .. } | CanonicalEvent::StopSequence(_) => {}
             }
         }
 
@@ -332,16 +332,25 @@ pub fn render_stream(model: String, mut events: EventStream) -> Response {
             "object": "chat.completion.chunk",
             "created": created,
             "model": actual_model,
-            "choices": [{"index": 0, "delta": {}, "finish_reason": final_stop.as_chat()}],
-            "usage": {
-                "prompt_tokens": final_usage.input_tokens + final_usage.cache_read_tokens + final_usage.cache_write_tokens,
-                "completion_tokens": final_usage.output_tokens,
-                "total_tokens": final_usage.input_tokens + final_usage.cache_read_tokens + final_usage.cache_write_tokens + final_usage.output_tokens
-            }
+            "choices": [{"index": 0, "delta": {}, "finish_reason": final_stop.as_chat()}]
         });
         let _ = tx
             .send(Ok(Event::default().data(final_chunk.to_string())))
             .await;
+        if include_usage {
+            let usage_chunk = json!({
+                "id":chat_id,"object":"chat.completion.chunk","created":created,"model":actual_model,
+                "choices":[],
+                "usage": {
+                    "prompt_tokens": final_usage.input_tokens + final_usage.cache_read_tokens + final_usage.cache_write_tokens,
+                    "completion_tokens": final_usage.output_tokens,
+                    "total_tokens": final_usage.input_tokens + final_usage.cache_read_tokens + final_usage.cache_write_tokens + final_usage.output_tokens
+                }
+            });
+            let _ = tx
+                .send(Ok(Event::default().data(usage_chunk.to_string())))
+                .await;
+        }
         let _ = tx.send(Ok(Event::default().data("[DONE]"))).await;
     })
 }

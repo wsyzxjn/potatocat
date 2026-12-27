@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Once};
@@ -39,8 +39,8 @@ pub struct McpCallbackResponse {
     pub content: Value,
     #[serde(default)]
     pub is_error: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<McpTool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<McpTool>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,7 +57,9 @@ pub fn run_mcp_helper(
     tools_path: PathBuf,
     listed_path: Option<PathBuf>,
 ) -> Result<(), String> {
-    let raw_tools = fs::read_to_string(&tools_path)
+    let mut raw_tools = String::new();
+    fs::File::open(&tools_path)
+        .and_then(|f| f.take(64 * 1024 * 1024).read_to_string(&mut raw_tools))
         .map_err(|err| format!("read tools {}: {err}", tools_path.display()))?;
     let initial_tools: Vec<McpTool> =
         serde_json::from_str(&raw_tools).map_err(|err| format!("parse tools json: {err}"))?;
@@ -68,14 +70,16 @@ pub fn run_mcp_helper(
     let socket_path = Arc::new(socket_path);
     let listed_path = Arc::new(listed_path);
 
+    let calls = Arc::new(tokio::sync::Semaphore::new(16));
     let stdin = io::stdin();
     let mut reader = BufReader::with_capacity(64 * 1024, stdin.lock());
     let mut line = String::new();
 
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        match (&mut reader).take(16 * 1024 * 1024).read_line(&mut line) {
             Ok(0) => break,
+            Ok(_) if !line.ends_with('\n') => return Err("MCP line too large or truncated".into()),
             Ok(_) => {}
             Err(err) => return Err(format!("stdin read error: {err}")),
         }
@@ -96,7 +100,21 @@ pub fn run_mcp_helper(
         let socket_path = socket_path.clone();
         let listed_path = listed_path.clone();
 
-        thread::spawn(move || {
+        let call = req.method == "tools/call";
+        let permit = if call {
+            let Ok(permit) = calls.clone().try_acquire_owned() else {
+                write_json_line(
+                    &stdout_lock,
+                    &json!({"jsonrpc":"2.0","id":req_id,"error":{"code":-32000,"message":"too many active tool calls"}}),
+                );
+                continue;
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let handle = move || {
+            let _permit = permit;
             let (result, rpc_err) = match req.method.as_str() {
                 "initialize" => (
                     Some(json!({
@@ -137,10 +155,10 @@ pub fn run_mcp_helper(
                     };
                     match invoke_socket(&socket_path, &cb_req) {
                         Ok(cb_res) => {
-                            if !cb_res.tools.is_empty() {
+                            if let Some(tools) = cb_res.tools {
                                 let mut guard = tools_state.lock().unwrap();
-                                if *guard != cb_res.tools {
-                                    *guard = cb_res.tools;
+                                if *guard != tools {
+                                    *guard = tools;
                                     drop(guard);
                                     write_json_line(
                                         &stdout_lock,
@@ -183,7 +201,14 @@ pub fn run_mcp_helper(
                     let _ = fs::write(path, b"");
                 });
             }
-        });
+        };
+        if call {
+            thread::Builder::new()
+                .spawn(handle)
+                .map_err(|e| e.to_string())?;
+        } else {
+            handle();
+        }
     }
 
     Ok(())
@@ -204,7 +229,7 @@ fn invoke_socket(
         .flush()
         .map_err(|err| format!("flush callback: {err}"))?;
 
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::new(stream.take(64 * 1024 * 1024));
     let mut resp_line = String::new();
     reader
         .read_line(&mut resp_line)
@@ -244,7 +269,7 @@ mod tests {
             let resp = McpCallbackResponse {
                 content: json!([{"type": "text", "text": "file-content"}]),
                 is_error: false,
-                tools: Vec::new(),
+                tools: None,
             };
             let mut writer = stream;
             let mut encoded = serde_json::to_string(&resp).unwrap();

@@ -17,7 +17,8 @@ def option(name):
 
 
 cfg = Path(os.environ["CLAUDE_CONFIG_DIR"])
-sid = option("--session-id")
+resume = "--resume" in sys.argv
+sid = option("--resume") if resume else option("--session-id")
 transcript = cfg / "projects" / "fake" / (sid + ".jsonl")
 transcript.parent.mkdir(parents=True, exist_ok=True)
 system = Path(option("--append-system-prompt-file")).read_text() if "--append-system-prompt-file" in sys.argv else ""
@@ -78,8 +79,9 @@ def callback(call, queued):
 def reply(messages, turn):
     if port.exists():
         conn = http.client.HTTPConnection("127.0.0.1", int(port.read_text()), timeout=10)
-        body = dict(model=option("--model"), max_tokens=65536, system=system,
+        body = dict(model=option("--model"), max_tokens=int(os.getenv("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "65536")), system=system,
                     messages=messages, tools=tools)
+        body.update(json.loads(os.environ.get("CLAUDE_CODE_EXTRA_BODY", "{}")))
         conn.request("POST", "/v1/messages", json.dumps(body), {"Content-Type": "application/json"})
         res = conn.getresponse()
         data = json.loads(res.read(2**20))
@@ -101,6 +103,9 @@ tty.setraw(0)
 try:
     print("\x1b[6nClaude Code Ready\r\n❯\u00a0", end="", flush=True)
     turn = 0
+    if resume:
+        with transcript.open() as existing:
+            turn = sum(json.loads(line).get("subtype") == "turn_duration" for line in existing)
     history = []
     while True:
         turn += 1

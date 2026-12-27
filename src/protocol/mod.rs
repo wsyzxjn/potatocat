@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod chat;
+mod options;
 pub mod responses;
 pub mod responses_ws;
 
@@ -126,6 +127,7 @@ pub fn decode_body(
     raw: Bytes,
     max_body_bytes: usize,
 ) -> Result<Vec<u8>, GatewayError> {
+    crate::metrics::INPUT_WIRE_BYTES.add(raw.len() as u64);
     let encoding = headers
         .get("content-encoding")
         .and_then(|val| val.to_str().ok())
@@ -203,6 +205,7 @@ fn decode_json_reader<R: Read>(
         BufReader::with_capacity(16 * 1024, BoundedReader::new(reader, max_body_bytes));
     match serde_json::from_reader(&mut limited) {
         Ok(val) => {
+            crate::metrics::INPUT_BYTES.add((max_body_bytes - limited.get_ref().remaining) as u64);
             if limited.get_ref().exceeded {
                 return Err(GatewayError::PayloadTooLarge(format!(
                     "decompressed {label} body exceeds {max_body_bytes} bytes"
@@ -234,6 +237,7 @@ pub fn decode_json_body(
     raw: Bytes,
     max_body_bytes: usize,
 ) -> Result<Value, GatewayError> {
+    crate::metrics::INPUT_WIRE_BYTES.add(raw.len() as u64);
     let encoding = headers
         .get("content-encoding")
         .and_then(|val| val.to_str().ok())
@@ -247,6 +251,7 @@ pub fn decode_json_body(
                     "request body exceeds {max_body_bytes} bytes"
                 )));
             }
+            crate::metrics::INPUT_BYTES.add(raw.len() as u64);
             serde_json::from_slice(&raw)
                 .map_err(|err| GatewayError::BadRequest(format!("invalid JSON body: {err}")))
         }

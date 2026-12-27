@@ -10,18 +10,16 @@ pub const MCP_TOOL_PREFIX: &str = "mcp__tools__";
 
 pub struct TapHandle {
     _registration: TapRegistration,
-    rx: mpsc::UnboundedReceiver<TapMessage>,
+    rx: mpsc::Receiver<TapMessage>,
     open_streams: HashMap<i64, TapStreamState>,
-    ended_streams: HashSet<i64>,
     started_messages: HashSet<String>,
     dropped_messages: HashSet<String>,
-    block_tools: HashMap<usize, (String, String, String)>,
 }
 
 #[derive(Default)]
 struct TapStreamState {
     msg_id: String,
-    stopped: bool,
+    block_tools: HashMap<usize, (String, String, String)>,
     usage: Usage,
 }
 
@@ -32,12 +30,17 @@ impl TapHandle {
             _registration: registration,
             rx,
             open_streams: HashMap::new(),
-            ended_streams: HashSet::new(),
             started_messages: HashSet::new(),
             dropped_messages: HashSet::new(),
-            block_tools: HashMap::new(),
         };
         (handle, env)
+    }
+
+    pub fn begin_turn(&mut self) {
+        if self.open_streams.is_empty() {
+            self.started_messages.clear();
+            self.dropped_messages.clear();
+        }
     }
 
     pub fn has_started(&self, msg_id: &str) -> bool {
@@ -56,7 +59,9 @@ impl TapHandle {
 
     pub fn drain_events(&mut self) -> Vec<CanonicalEvent> {
         let mut out = Vec::new();
-        while let Ok(msg) = self.rx.try_recv() {
+        while out.len() < 64
+            && let Ok(msg) = self.rx.try_recv()
+        {
             self.handle_message(msg, &mut out);
         }
         out
@@ -66,7 +71,9 @@ impl TapHandle {
         let first = self.rx.recv().await?;
         let mut out = Vec::new();
         self.handle_message(first, &mut out);
-        while let Ok(msg) = self.rx.try_recv() {
+        while out.len() < 64
+            && let Ok(msg) = self.rx.try_recv()
+        {
             self.handle_message(msg, &mut out);
         }
         Some(out)
@@ -75,17 +82,14 @@ impl TapHandle {
     fn handle_message(&mut self, msg: TapMessage, out: &mut Vec<CanonicalEvent>) {
         match msg {
             TapMessage::Open { stream_id } => {
-                if !self.ended_streams.contains(&stream_id) {
-                    self.open_streams
-                        .insert(stream_id, TapStreamState::default());
-                }
+                self.open_streams
+                    .insert(stream_id, TapStreamState::default());
             }
             TapMessage::End { stream_id } => {
                 self.open_streams.remove(&stream_id);
-                self.ended_streams.insert(stream_id);
             }
             TapMessage::Event { stream_id, event } => {
-                if !self.ended_streams.contains(&stream_id) {
+                if self.open_streams.contains_key(&stream_id) {
                     self.handle_sse_event(stream_id, &event, out);
                 }
             }
@@ -110,12 +114,13 @@ impl TapHandle {
                 .unwrap_or("")
                 .to_string();
             let usage = parse_anthropic_usage(msg.get("usage"));
+            crate::metrics::TAP_MESSAGES.inc();
             self.started_messages.insert(msg_id.clone());
             self.open_streams.insert(
                 stream_id,
                 TapStreamState {
                     msg_id: msg_id.clone(),
-                    stopped: false,
+                    block_tools: HashMap::new(),
                     usage: usage.clone(),
                 },
             );
@@ -147,7 +152,7 @@ impl TapHandle {
                     let raw_name = block.get("name").and_then(Value::as_str).unwrap_or("");
                     if let Some(stripped) = raw_name.strip_prefix(MCP_TOOL_PREFIX) {
                         let name = stripped.to_string();
-                        self.block_tools
+                        st.block_tools
                             .insert(index, (id.clone(), name.clone(), String::new()));
                         out.push(CanonicalEvent::ToolUseStart { id, name });
                     }
@@ -180,7 +185,7 @@ impl TapHandle {
                     }
                     "input_json_delta" => {
                         if let Some(partial) = delta.get("partial_json").and_then(Value::as_str)
-                            && let Some((tool_id, _, buf)) = self.block_tools.get_mut(&index)
+                            && let Some((tool_id, _, buf)) = st.block_tools.get_mut(&index)
                         {
                             buf.push_str(partial);
                             out.push(CanonicalEvent::ToolUseInputDelta {
@@ -194,7 +199,7 @@ impl TapHandle {
             }
             "content_block_stop" => {
                 let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if let Some((tool_id, name, buf)) = self.block_tools.remove(&index) {
+                if let Some((tool_id, name, buf)) = st.block_tools.remove(&index) {
                     let input = serde_json::from_str::<Value>(&buf)
                         .unwrap_or_else(|_| serde_json::json!({}));
                     out.push(CanonicalEvent::ToolUseComplete {
@@ -219,6 +224,9 @@ impl TapHandle {
                     st.usage.cache_write_tokens = delta_usage.cache_write_tokens;
                 }
                 out.push(CanonicalEvent::UsageUpdate(st.usage.clone()));
+                if let Some(stop) = ev["delta"]["stop_sequence"].as_str() {
+                    out.push(CanonicalEvent::StopSequence(stop.into()));
+                }
                 if let Some(reason) = ev
                     .get("delta")
                     .and_then(|d| d.get("stop_reason"))
@@ -230,9 +238,6 @@ impl TapHandle {
                         usage: st.usage.clone(),
                     });
                 }
-            }
-            "message_stop" => {
-                st.stopped = true;
             }
             _ => {}
         }
