@@ -414,6 +414,11 @@ impl TapProxy {
     }
 
     #[cfg(test)]
+    pub(super) fn session_sender(&self, session_id: &str) -> mpsc::Sender<TapMessage> {
+        self.sessions.lock().unwrap()[session_id].tx.clone()
+    }
+
+    #[cfg(test)]
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }

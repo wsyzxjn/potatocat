@@ -7,8 +7,8 @@ use tokio::sync::Notify;
 
 use serde_json::Value;
 
-use crate::backend::claude_code::tap::{parse_anthropic_usage, strip_mcp_prefix};
-use crate::ir::Usage;
+use crate::backend::claude_code::tap::{MCP_TOOL_PREFIX, parse_anthropic_usage, strip_mcp_prefix};
+use crate::ir::{CanonicalEvent, Usage};
 
 #[derive(Debug, Clone)]
 pub enum TranscriptRow {
@@ -242,4 +242,27 @@ fn is_user_prompt(msg: Option<&Value>) -> bool {
 
 pub fn normalize_tool_name(raw: &str) -> String {
     strip_mcp_prefix(raw).to_string()
+}
+
+pub(super) fn block_event(mut block: Value) -> Option<CanonicalEvent> {
+    match block["type"].as_str()? {
+        "thinking" => Some(CanonicalEvent::ThinkingDelta {
+            thinking: block["thinking"].as_str()?.to_owned(),
+        }),
+        "text" => Some(CanonicalEvent::TextDelta {
+            text: block["text"].as_str()?.to_owned(),
+        }),
+        "tool_use" => Some(CanonicalEvent::ToolUseComplete {
+            id: block["id"].as_str()?.to_owned(),
+            name: block["name"]
+                .as_str()?
+                .strip_prefix(MCP_TOOL_PREFIX)?
+                .to_owned(),
+            input: block
+                .get_mut("input")
+                .map(Value::take)
+                .unwrap_or_else(|| serde_json::json!({})),
+        }),
+        _ => None,
+    }
 }

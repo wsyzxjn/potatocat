@@ -298,6 +298,33 @@ test("hot delta, full history verification, branch, tool disabling and gzip stre
   assert.equal(counters.history_loads, 1)
 })
 
+test("a delayed tool transcript never leaks into final SSE items or stored output", async t => {
+  const { dir, url, post } = await fixture(t)
+  const call = { type: "tool_use", id: "read_1", name: "mcp__tools__read", input: {} }
+  await writeFile(join(dir, "tool-reply.json"), JSON.stringify({
+    delayed: true, message: { id: "msg_read", model, content: [call] },
+  }))
+  const first = await (await post({ input: "start", tools: [tool] })).json()
+  assert.deepEqual(first.output.map(item => item.call_id), [call.id])
+
+  const response = await post({
+    stream: true, previous_response_id: first.id, potatocat_reuse_tools: true,
+    input: [{ type: "function_call_output", call_id: call.id, output: "ok" }],
+  })
+  assert.equal(response.status, 200)
+  const events = (await response.text()).split("\n").filter(line => line.startsWith("data: "))
+    .map(line => JSON.parse(line.slice(6)))
+  for (const type of ["response.output_item.added", "response.output_item.done"]) {
+    assert.deepEqual(events.filter(e => e.type === type).map(e => e.item.type), ["message"])
+  }
+  assert.equal(events.at(-1).type, "response.completed")
+  const final = events.at(-1).response
+  assert.deepEqual(final.output.map(item => item.type), ["message"])
+  assert.equal(final.output[0].content[0].text, "reply-1:start")
+  const stored = await fetch(url + "/v1/responses/" + final.id).then(r => r.json())
+  assert.deepEqual(stored.output, final.output)
+})
+
 test("account routing honors quota, shared capacity and parked tools", async t => {
   const { url, post, dir } = await fixture(t, { accounts: [["high", 95], ["low", 10], ["zero", 100]] })
   const usage = await fetch(url + "/v1/usage").then(r => r.json())

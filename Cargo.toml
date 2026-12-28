@@ -1,6 +1,6 @@
 [package]
 name = "potatocat"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Lightweight multi-protocol AI gateway with disk-backed Responses incremental state and Claude Code PTY backend"
 

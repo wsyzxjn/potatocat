@@ -20,7 +20,9 @@ use crate::backend::claude_code::mcp_helper::{McpCallbackRequest, McpCallbackRes
 use crate::backend::claude_code::proxy::{PROXY_CA_DIR_PREFIX, TapProxy};
 use crate::backend::claude_code::pty::{spawn_in_pty, terminate_process_group};
 use crate::backend::claude_code::tap::{MCP_TOOL_PREFIX, TapHandle};
-use crate::backend::claude_code::transcript::{TranscriptRow, TranscriptTail, normalize_tool_name};
+use crate::backend::claude_code::transcript::{
+    TranscriptRow, TranscriptTail, block_event, normalize_tool_name,
+};
 use crate::config::ClaudeCodeConfig;
 use crate::error::GatewayError;
 use crate::ir::{CanonicalEvent, ContentBlock, Message, Role, StopReason, ToolDef, Usage};
@@ -84,6 +86,9 @@ pub struct ClaudeSession {
     transcript: TranscriptTail,
     buffered_rows: VecDeque<TranscriptRow>,
     mcp_rx: mpsc::Receiver<PendingToolCall>,
+    // A single Claude turn can span many MCP pauses and API responses.
+    // Answering a call removes its pending callback, not its delivery record.
+    emitted_tools: HashSet<String>,
     // An announced tool may not reach MCP until the previous callback is answered.
     pending_tools: HashMap<String, Option<oneshot::Sender<McpCallbackResponse>>>,
     mcp_task: tokio::task::JoinHandle<()>,
@@ -535,6 +540,7 @@ impl ClaudeSession {
             transcript,
             buffered_rows: VecDeque::new(),
             mcp_rx,
+            emitted_tools: HashSet::new(),
             pending_tools: HashMap::new(),
             mcp_task: tokio::spawn(run_mcp_socket_server(listener, mcp_tx)),
             listed_file,
@@ -609,6 +615,15 @@ impl ClaudeSession {
 
     pub fn has_any_pending_tools(&self) -> bool {
         !self.pending_tools.is_empty()
+    }
+
+    // Tap, transcript and MCP can each be the first to report the same call.
+    fn announce_tool(&mut self, id: &str) -> bool {
+        if !self.emitted_tools.insert(id.to_owned()) {
+            return false;
+        }
+        self.pending_tools.insert(id.to_owned(), None);
+        true
     }
 
     fn plain_screen(&self) -> String {
@@ -1171,18 +1186,15 @@ impl ClaudeSession {
     ) -> Result<(), GatewayError> {
         let deadline = Instant::now() + self.turn_timeout;
         let mut last_usage = Usage::default();
-        let mut emitted_tools: HashSet<String> = HashSet::new();
-        let mut expected_tool_ids: HashSet<String> = HashSet::new();
+        let mut saw_tool_announcement = false;
         let mut first_tool_at: Option<Instant> = None;
         let mut last_tool_at: Option<Instant> = None;
         let mut tap_events = Vec::new();
         let mut ready_call = None;
         let mut final_reason = StopReason::EndTurn;
-        if let Some(tap) = &mut self.tap {
-            tap.begin_turn();
-        }
+        let mut settle_until = None;
 
-        loop {
+        'events: loop {
             if let Some(ref mut tap) = self.tap {
                 tap_events.extend(tap.drain_events());
             }
@@ -1195,11 +1207,17 @@ impl ClaudeSession {
                     }
                     CanonicalEvent::UsageUpdate(usage)
                     | CanonicalEvent::MessageStart { usage, .. } => last_usage = usage.clone(),
+                    CanonicalEvent::ToolUseStart { id, .. }
+                    | CanonicalEvent::ToolUseInputDelta { id, .. }
+                        if self.emitted_tools.contains(id) =>
+                    {
+                        continue;
+                    }
                     CanonicalEvent::ToolUseComplete { id, .. } => {
-                        expected_tool_ids.insert(id.clone());
-                        if !emitted_tools.insert(id.clone()) {
+                        if !self.announce_tool(id) {
                             continue;
                         }
+                        saw_tool_announcement = true;
                     }
                     _ => {}
                 }
@@ -1209,17 +1227,44 @@ impl ClaudeSession {
                 }
             }
 
+            // Drain the end of the tap through the same filters as live events.
+            if let Some(until) = settle_until {
+                if let Some(tap) = &mut self.tap {
+                    if tap.is_streaming(false)
+                        && let Ok(Some(events)) =
+                            tokio::time::timeout_at(until, tap.recv_next()).await
+                    {
+                        tap_events = events;
+                        continue;
+                    }
+                    tap.finish_turn();
+                }
+                self.emitted_tools.clear();
+                self.pending_tools.clear();
+                self.busy = false;
+                self.last_used = Instant::now();
+                let _ = tx
+                    .send(CanonicalEvent::MessageEnd {
+                        stop_reason: final_reason,
+                        usage: last_usage,
+                    })
+                    .await;
+                return Ok(());
+            }
+
             while let Some(call) = ready_call.take().or_else(|| self.mcp_rx.try_recv().ok()) {
                 if let Some(response) = early_results.remove(&call.call_id) {
                     let _ = call.responder.send(response);
                     continue;
                 }
-                let clean_name = normalize_tool_name(&call.name);
-                let call_id = call.call_id.clone();
-                self.pending_tools
-                    .insert(call_id.clone(), Some(call.responder));
-                if !emitted_tools.contains(&call_id) {
-                    emitted_tools.insert(call_id.clone());
+                let call_id = call.call_id;
+                let first_delivery = self.announce_tool(&call_id);
+                let Some(slot @ None) = self.pending_tools.get_mut(&call_id) else {
+                    continue;
+                };
+                *slot = Some(call.responder);
+                if first_delivery {
+                    let clean_name = normalize_tool_name(&call.name);
                     self.reply.tool(&call_id, &clean_name, &call.arguments);
                     let _ = tx
                         .send(CanonicalEvent::ToolUseComplete {
@@ -1242,18 +1287,13 @@ impl ClaudeSession {
                     .as_ref()
                     .map(|handle| handle.is_streaming(false))
                     .unwrap_or(false);
-                let all_expected_arrived = !expected_tool_ids.is_empty()
-                    && expected_tool_ids
-                        .iter()
-                        .all(|id| self.pending_tools.contains_key(id));
+                let all_expected_arrived =
+                    saw_tool_announcement && self.pending_tools.values().all(Option::is_some);
                 let quiet_settled = last_tool_at
                     .map(|ts| ts.elapsed() >= Duration::from_millis(150))
                     .unwrap_or(false);
                 let max_wait_reached = tool_ts.elapsed() >= Duration::from_millis(1500);
                 if (!streaming && (all_expected_arrived || quiet_settled)) || max_wait_reached {
-                    for id in emitted_tools {
-                        self.pending_tools.entry(id).or_default();
-                    }
                     self.parked_since = Some(Instant::now());
                     self.last_used = Instant::now();
                     let _ = tx
@@ -1283,88 +1323,41 @@ impl ClaudeSession {
                         truncated,
                         stop_sequence,
                     } => {
+                        if id.is_empty() || model == "<synthetic>" {
+                            continue;
+                        }
+                        if let Some(tap) = &mut self.tap {
+                            if tap.has_started(&id) {
+                                continue;
+                            }
+                            tap.mark_dropped(&id);
+                        }
                         if truncated {
                             final_reason = StopReason::MaxTokens;
                         }
                         if usage.input_tokens > 0 || usage.output_tokens > 0 {
                             last_usage = usage.clone();
                         }
-                        let streamed_by_tap = self
-                            .tap
-                            .as_ref()
-                            .map(|handle| handle.has_started(&id))
-                            .unwrap_or(false);
-                        if !streamed_by_tap && !id.is_empty() && model != "<synthetic>" {
-                            if let Some(sequence) = stop_sequence {
-                                let _ = tx.send(CanonicalEvent::StopSequence(sequence)).await;
-                            }
-                            metrics::TRANSCRIPT_MESSAGES.inc();
-                            if let Some(ref mut tap) = self.tap {
-                                tap.mark_dropped(&id);
-                            }
-                            let _ = tx
-                                .send(CanonicalEvent::MessageStart {
-                                    id: id.clone(),
-                                    model: model.clone(),
-                                    usage: usage.clone(),
-                                })
-                                .await;
-                            for block in content {
-                                match block.get("type").and_then(Value::as_str).unwrap_or("") {
-                                    "thinking" => {
-                                        if let Some(thinking) =
-                                            block.get("thinking").and_then(Value::as_str)
-                                        {
-                                            let _ = tx
-                                                .send(CanonicalEvent::ThinkingDelta {
-                                                    thinking: thinking.to_string(),
-                                                })
-                                                .await;
-                                        }
-                                    }
-                                    "text" => {
-                                        if let Some(text) =
-                                            block.get("text").and_then(Value::as_str)
-                                        {
-                                            self.reply.text.update(text);
-                                            let _ = tx
-                                                .send(CanonicalEvent::TextDelta {
-                                                    text: text.to_string(),
-                                                })
-                                                .await;
-                                        }
-                                    }
-                                    "tool_use" => {
-                                        let raw_name =
-                                            block.get("name").and_then(Value::as_str).unwrap_or("");
-                                        if !raw_name.starts_with(MCP_TOOL_PREFIX) {
-                                            continue;
-                                        }
-                                        let tool_id = block
-                                            .get("id")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("")
-                                            .to_string();
-                                        let name = normalize_tool_name(raw_name);
-                                        let input = block
-                                            .get("input")
-                                            .cloned()
-                                            .unwrap_or_else(|| json!({}));
-                                        if !emitted_tools.contains(&tool_id) {
-                                            emitted_tools.insert(tool_id.clone());
-                                            expected_tool_ids.insert(tool_id.clone());
-                                            self.reply.tool(&tool_id, &name, &input);
-                                            let _ = tx
-                                                .send(CanonicalEvent::ToolUseComplete {
-                                                    id: tool_id,
-                                                    name,
-                                                    input,
-                                                })
-                                                .await;
-                                        }
-                                    }
-                                    _ => {}
+                        if let Some(sequence) = stop_sequence {
+                            let _ = tx.send(CanonicalEvent::StopSequence(sequence)).await;
+                        }
+                        // An MCP callback may have delivered some or all of this row.
+                        // Start a message only when there's a fresh block to send.
+                        let mut start = Some(CanonicalEvent::MessageStart { id, model, usage });
+                        for event in content.into_iter().filter_map(block_event) {
+                            if let CanonicalEvent::ToolUseComplete { id, .. } = &event {
+                                if !self.announce_tool(id) {
+                                    continue;
                                 }
+                                saw_tool_announcement = true;
+                            }
+                            if let Some(start) = start.take() {
+                                metrics::TRANSCRIPT_MESSAGES.inc();
+                                let _ = tx.send(start).await;
+                            }
+                            self.reply.record(&event);
+                            if tx.send(event).await.is_err() {
+                                return Ok(());
                             }
                         }
                     }
@@ -1376,47 +1369,9 @@ impl ClaudeSession {
                         return Ok(());
                     }
                     TranscriptRow::TurnDone => {
-                        if let Some(ref mut tap) = self.tap {
-                            let settle_until = Instant::now() + Duration::from_millis(600);
-                            loop {
-                                let mut batch = tap.drain_events();
-                                if batch.is_empty() {
-                                    if !tap.is_streaming(false) || Instant::now() >= settle_until {
-                                        break;
-                                    }
-                                    let remaining =
-                                        settle_until.saturating_duration_since(Instant::now());
-                                    match tokio::time::timeout(remaining, tap.recv_next()).await {
-                                        Ok(Some(events)) => batch = events,
-                                        _ => break,
-                                    }
-                                }
-                                for ev in batch {
-                                    match &ev {
-                                        CanonicalEvent::MessageEnd { stop_reason, usage } => {
-                                            last_usage = usage.clone();
-                                            final_reason = *stop_reason;
-                                            continue;
-                                        }
-                                        CanonicalEvent::UsageUpdate(usage) => {
-                                            last_usage = usage.clone()
-                                        }
-                                        _ => {}
-                                    }
-                                    self.reply.record(&ev);
-                                    let _ = tx.send(ev).await;
-                                }
-                            }
-                        }
-                        self.busy = false;
-                        self.last_used = Instant::now();
-                        let _ = tx
-                            .send(CanonicalEvent::MessageEnd {
-                                stop_reason: final_reason,
-                                usage: last_usage,
-                            })
-                            .await;
-                        return Ok(());
+                        settle_until =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(600));
+                        continue 'events;
                     }
                 }
             }
@@ -1839,6 +1794,174 @@ mod tests {
                 assert!(text.contains("original question"));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn delayed_transcript_does_not_reissue_answered_mcp_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = fake_config(&tmp);
+        let dir = cfg.config_dir.clone().unwrap();
+        let message = json!({"id":"batch","model":"claude-test","content":[
+            {"type":"tool_use","id":"a","name":"mcp__tools__read","input":{}},
+            {"type":"tool_use","id":"b","name":"mcp__tools__read","input":{}}
+        ]});
+        fs::write(
+            dir.join("tool-reply.json"),
+            json!({"message":message,"delayed":true}).to_string(),
+        )
+        .unwrap();
+        let backend = ClaudeCodeBackend::init(cfg, tmp.path());
+        let store = mock_store(&tmp);
+        let mut parent = None::<String>;
+        let mut input = json!("start");
+        // With no tap or transcript yet, each serial callback parks the PTY once.
+        for expected in [Some("a"), Some("b"), None] {
+            let (req, ctx) = responses::parse_request_value(
+                json!({"model":"claude-test","input":input,"previous_response_id":parent,
+                       "tools":[{"name":"read"}]}),
+                "caller".into(),
+                None,
+                &store,
+            )
+            .unwrap();
+            parent = Some(ctx.response_id.clone());
+            let events = backend.invoke(req).await.unwrap();
+            let res = responses::render_json(ctx, store.clone(), events)
+                .await
+                .unwrap();
+            let body: Value =
+                serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 8192).await.unwrap())
+                    .unwrap();
+            let output = body["output"].as_array().unwrap();
+            assert_eq!(output.len(), 1, "{output:?}");
+            if let Some(id) = expected {
+                assert_eq!(output[0]["call_id"], id);
+                input = json!([{"type":"function_call_output","call_id":id,"output":"ok"}]);
+            } else {
+                assert_eq!(output[0]["content"][0]["text"], "reply-1:start");
+            }
+        }
+        assert_eq!(
+            fs::read_to_string(dir.join("results"))
+                .unwrap()
+                .lines()
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_transcript_does_not_replay_tapped_message_on_resume() {
+        check_message_delivery(true).await;
+    }
+
+    #[tokio::test]
+    async fn delayed_tap_does_not_replay_transcript_message_on_resume() {
+        check_message_delivery(false).await;
+    }
+
+    async fn check_message_delivery(tap_first: bool) {
+        use crate::backend::claude_code::proxy::TapMessage;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = fake_config(&tmp);
+        cfg.enable_tap = true;
+        let call = json!({"type":"tool_use","id":"a","name":"mcp__tools__read","input":{}});
+        let message = json!({"id":"msg_tool","model":"claude-test","content":[
+            {"type":"thinking","thinking":"plan"},{"type":"text","text":"checking"},call
+        ]});
+        fs::write(
+            cfg.config_dir.as_ref().unwrap().join("tool-reply.json"),
+            json!({"message":message,"delayed":tap_first}).to_string(),
+        )
+        .unwrap();
+        let backend = ClaudeCodeBackend::init(cfg, tmp.path());
+        let (req, _) = responses::parse_request_value(
+            json!({"model":"claude-test","input":"start","tools":[{"name":"read"}]}),
+            "caller".into(),
+            None,
+            &mock_store(&tmp),
+        )
+        .unwrap();
+        let (mut session, _) = backend.acquire_session(&req, &req.model).await.unwrap();
+        let tap = backend
+            .ensure_tap_proxy()
+            .await
+            .unwrap()
+            .session_sender(&session.session_id);
+        let send_tap = |stream_id| {
+            tap.try_send(TapMessage::Open { stream_id }).unwrap();
+            for event in [
+                json!({"type":"message_start","message":{"id":message["id"],"model":req.model}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}),
+                json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"checking"}}),
+                json!({"type":"content_block_start","index":2,"content_block":call}),
+                json!({"type":"content_block_stop","index":2}),
+            ] {
+                tap.try_send(TapMessage::Event { stream_id, event })
+                    .unwrap();
+            }
+            tap.try_send(TapMessage::End { stream_id }).unwrap();
+        };
+        if tap_first {
+            send_tap(1);
+            send_tap(2); // The same message on a second SSE stream.
+        }
+
+        let (tx, mut rx) = mpsc::channel(32);
+        session
+            .run_turn(req.messages, req.tools.clone(), tx)
+            .await
+            .unwrap();
+        let mut text = String::new();
+        let mut thinking = String::new();
+        let mut calls = Vec::new();
+        let mut stops = Vec::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                CanonicalEvent::TextDelta { text: delta } => text.push_str(&delta),
+                CanonicalEvent::ThinkingDelta { thinking: delta } => thinking.push_str(&delta),
+                CanonicalEvent::ToolUseComplete { id, .. } => calls.push(id),
+                CanonicalEvent::MessageEnd { stop_reason, .. } => stops.push(stop_reason),
+                _ => {}
+            }
+        }
+        assert_eq!(text, "checking");
+        assert_eq!(thinking, "plan");
+        assert_eq!(calls, ["a"]);
+        assert_eq!(stops, [StopReason::ToolUse]);
+
+        if !tap_first {
+            send_tap(1);
+        }
+        let result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "a".into(),
+                content: vec![],
+                is_error: false,
+            }],
+        };
+        session.delta = true;
+        let (tx, mut rx) = mpsc::channel(32);
+        session.run_turn(vec![result], req.tools, tx).await.unwrap();
+        assert!(
+            matches!(rx.recv().await, Some(CanonicalEvent::MessageStart { id, .. }) if id != "msg_tool")
+        );
+        assert!(
+            matches!(rx.recv().await, Some(CanonicalEvent::TextDelta { text }) if text == "reply-1:start")
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(CanonicalEvent::MessageEnd {
+                stop_reason: StopReason::EndTurn,
+                ..
+            })
+        ));
+        assert!(rx.recv().await.is_none());
+        assert!(!session.has_any_pending_tools());
+        assert!(session.emitted_tools.is_empty());
+        assert!(!session.tap.as_ref().unwrap().has_started("msg_tool"));
     }
 
     #[tokio::test]

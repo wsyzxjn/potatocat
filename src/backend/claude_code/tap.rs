@@ -36,11 +36,12 @@ impl TapHandle {
         (handle, env)
     }
 
-    pub fn begin_turn(&mut self) {
-        if self.open_streams.is_empty() {
-            self.started_messages.clear();
-            self.dropped_messages.clear();
-        }
+    // MCP parking can close the SSE stream before its JSONL rows arrive.
+    // Keep the selected source for each message until Claude reports turn_duration.
+    pub fn finish_turn(&mut self) {
+        self.open_streams.clear();
+        self.started_messages.clear();
+        self.dropped_messages.clear();
     }
 
     pub fn has_started(&self, msg_id: &str) -> bool {
@@ -105,7 +106,10 @@ impl TapHandle {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            if self.dropped_messages.contains(&msg_id) {
+            if self.dropped_messages.contains(&msg_id)
+                || !self.started_messages.insert(msg_id.clone())
+            {
+                self.open_streams.remove(&stream_id);
                 return;
             }
             let model = msg
@@ -115,7 +119,6 @@ impl TapHandle {
                 .to_string();
             let usage = parse_anthropic_usage(msg.get("usage"));
             crate::metrics::TAP_MESSAGES.inc();
-            self.started_messages.insert(msg_id.clone());
             self.open_streams.insert(
                 stream_id,
                 TapStreamState {

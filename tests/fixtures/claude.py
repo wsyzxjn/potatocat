@@ -23,6 +23,8 @@ transcript = cfg / "projects" / "fake" / (sid + ".jsonl")
 transcript.parent.mkdir(parents=True, exist_ok=True)
 system = Path(option("--append-system-prompt-file")).read_text() if "--append-system-prompt-file" in sys.argv else ""
 port = cfg / "emulate-port"
+tool_reply_path = cfg / "tool-reply.json"
+tool_reply = json.loads(tool_reply_path.read_text()) if tool_reply_path.exists() else {}
 server = json.loads(option("--mcp-config"))["mcpServers"].get("tools")
 tools = []
 if server:
@@ -90,6 +92,8 @@ def reply(messages, turn):
             raise RuntimeError(data)
         return data
     if tools and turn == 1 and len(messages) == 1:
+        if tool_reply:
+            return tool_reply["message"]
         content = [{"type": "tool_use", "id": f"call_{i}", "name": t["name"], "input": {}}
                    for i, t in enumerate(tools)]
     else:
@@ -113,13 +117,18 @@ try:
         record(type="user", message=messages[0])
         while True:
             msg = reply(history + messages, turn)
-            record(type="assistant", message=msg)
             messages.append({"role": "assistant", "content": msg["content"]})
             calls = [b for b in msg["content"] if b["type"] == "tool_use"]
+            delayed = calls and tool_reply.get("delayed")
+            if not delayed:
+                record(type="assistant", message=msg)
             if not calls:
                 break
             queued = []
             results = [callback(call, queued) for call in calls]
+            if delayed:
+                # Force the transcript to arrive on resume, without racing a timer.
+                record(type="assistant", message=msg)
             messages.append({"role": "user", "content": results + queued})
         if port.exists():
             history.extend(messages)
