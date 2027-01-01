@@ -219,7 +219,7 @@ fn parse_image(block: &Value) -> Option<ContentBlock> {
         .unwrap_or("image/png");
     Some(ContentBlock::Image {
         media_type: media_type.into(),
-        data: data.into(),
+        data: data.to_owned().into(),
     })
 }
 

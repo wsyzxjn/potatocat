@@ -19,6 +19,11 @@ def option(name):
 cfg = Path(os.environ["CLAUDE_CONFIG_DIR"])
 resume = "--resume" in sys.argv
 sid = option("--resume") if resume else option("--session-id")
+if (cfg / "probe-temp").exists():
+    assert os.environ["TMPDIR"] == os.environ["CLAUDE_CODE_TMPDIR"]
+    images = Path(os.environ["CLAUDE_CODE_TMPDIR"]) / "claude" / sid / "images"
+    images.mkdir(parents=True)
+    (images / "1.png").touch()
 transcript = cfg / "projects" / "fake" / (sid + ".jsonl")
 transcript.parent.mkdir(parents=True, exist_ok=True)
 system = Path(option("--append-system-prompt-file")).read_text() if "--append-system-prompt-file" in sys.argv else ""
@@ -109,12 +114,33 @@ try:
     turn = 0
     if resume:
         with transcript.open() as existing:
-            turn = sum(json.loads(line).get("subtype") == "turn_duration" for line in existing)
+            rows = [json.loads(line) for line in existing]
+            turn = max(
+                sum(r.get("subtype") == "turn_duration" for r in rows),
+                sum(r.get("type") == "user" for r in rows),
+            )
     history = []
     while True:
         turn += 1
         messages = [{"role": "user", "content": read_paste()}]
         record(type="user", message=messages[0])
+        api_err_path = cfg / "api-error-once.json"
+        if api_err_path.exists():
+            api_err = json.loads(api_err_path.read_text())
+            api_err_path.unlink()
+            record(
+                type="assistant",
+                isApiErrorMessage=True,
+                apiErrorStatus=api_err.get("status", 429),
+                message={
+                    "id": f"err_{turn}",
+                    "model": "<synthetic>",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": api_err.get("message", "rate limited")}],
+                },
+            )
+            print("\r\n❯\u00a0", end="", flush=True)
+            continue
         while True:
             msg = reply(history + messages, turn)
             messages.append({"role": "assistant", "content": msg["content"]})

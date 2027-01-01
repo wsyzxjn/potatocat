@@ -123,7 +123,7 @@ impl TranscriptTail {
     }
 }
 
-fn find_transcript_file(projects_dir: &Path, session_id: &str) -> Option<PathBuf> {
+pub(super) fn find_transcript_file(projects_dir: &Path, session_id: &str) -> Option<PathBuf> {
     let target_name = format!("{session_id}.jsonl");
     let entries = fs::read_dir(projects_dir).ok()?;
     for entry in entries.flatten() {

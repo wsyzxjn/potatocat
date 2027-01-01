@@ -10,6 +10,9 @@ Restart=on-failure
 RestartSec=3
 LimitNOFILE=65535
 Environment=RUST_LOG=potatocat=info
+StateDirectory=potatocat/tmp
+StateDirectoryMode=0700
+Environment=TMPDIR=/var/lib/potatocat/tmp
 
 [Install]
 WantedBy=multi-user.target

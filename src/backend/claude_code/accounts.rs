@@ -140,6 +140,9 @@ impl Backend for Accounts {
                 owned |= Some(&key.affinity) == req.session_key.as_ref();
             }
             drop(idle);
+            if !owned && b.has_resume_match(&req, &model).await {
+                owned = true;
+            }
             let usage = utilization(&b.usage.snapshot(), &model);
             if usage >= 10000 || !b.can_launch() {
                 continue;
@@ -158,11 +161,8 @@ impl Backend for Accounts {
             && owner != idx
         {
             let other = &self.entries[owner].1;
-            if let Some(session) = other.idle.lock().await.remove(&key) {
+            if other.idle.lock().await.remove(&key).is_some() {
                 metrics::EVICTIONS.inc();
-                if other.cfg.native_resume {
-                    remember(&mut *other.retired.lock().await, key, &session);
-                }
             }
         }
         backend.invoke(req).await

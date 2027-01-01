@@ -1,12 +1,18 @@
-use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
+
+const ROWS: u16 = 50;
+const COLS: u16 = 200;
+
+pub fn terminal() -> vt100::Parser {
+    vt100::Parser::new(ROWS.try_into().unwrap(), COLS.try_into().unwrap(), 0)
+}
 
 pub struct PtyPair {
     pub master: File,
@@ -59,6 +65,9 @@ fn open_pty_linux() -> io::Result<(File, String)> {
 
 #[cfg(target_os = "macos")]
 fn open_pty_macos() -> io::Result<(File, String)> {
+    use std::ffi::CStr;
+    use std::os::fd::FromRawFd;
+
     let raw_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
     if raw_fd < 0 {
         return Err(io::Error::last_os_error());
@@ -86,7 +95,7 @@ pub fn spawn_in_pty(
     env: &[(String, String)],
     workdir: Option<&Path>,
 ) -> io::Result<(File, Child)> {
-    let pair = open_pty(50, 200)?;
+    let pair = open_pty(ROWS, COLS)?;
     let slave_stdin = pair.slave.try_clone()?;
     let slave_stdout = pair.slave.try_clone()?;
     let slave_stderr = pair.slave;

@@ -1,6 +1,6 @@
 [package]
 name = "potatocat"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Lightweight multi-protocol AI gateway with disk-backed Responses incremental state and Claude Code PTY backend"
 
@@ -23,7 +23,7 @@ libc = "0.2"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"] }
 regex = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
@@ -39,6 +39,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+vt100 = "0.18.1"
 webpki-root-certs = { version = "1", optional = true }
 webpki-roots = "1"
 zstd = "0.13"

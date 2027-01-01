@@ -136,7 +136,7 @@ fn parse_inner(
             .map(ToOwned::to_owned)
     });
 
-    let fresh_items = normalize_input_items(obj.remove("input"));
+    let mut fresh_items = normalize_input_items(obj.remove("input"));
     drop(obj);
     let response_id = format!("resp_{}", uuid::Uuid::new_v4().simple());
     // Without an affinity header or explicit cache key, follow the root of the chain.
@@ -195,7 +195,7 @@ fn parse_inner(
     let mut fresh_system = Vec::new();
     let mut fresh_messages = Vec::new();
     append_items_to_messages(
-        &fresh_items,
+        &mut fresh_items,
         &mut fresh_system,
         &mut fresh_messages,
         replied,
@@ -292,7 +292,11 @@ fn load_history(
                     "Previous response with id '{id}' not found."
                 ))
             })?;
-        if let Some(output) = record.response.get("output").and_then(Value::as_array) {
+        if let Some(output) = record
+            .response
+            .get_mut("output")
+            .and_then(Value::as_array_mut)
+        {
             append_items_to_messages(output, &mut record.system, &mut record.messages, true);
         }
         record.response = Value::Null;
@@ -386,7 +390,7 @@ fn normalize_input_items(raw: Option<Value>) -> Vec<Value> {
 }
 
 fn append_items_to_messages(
-    items: &[Value],
+    items: &mut [Value],
     system: &mut Vec<String>,
     messages: &mut Vec<Message>,
     mut replied: bool,
@@ -443,7 +447,7 @@ fn append_items_to_messages(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let content = super::openai_tool_output(item.get("output"));
+                let content = super::openai_tool_output(item.get_mut("output").map(Value::take));
                 let block = ContentBlock::ToolResult {
                     tool_use_id,
                     content,
@@ -485,8 +489,8 @@ fn append_items_to_messages(
                 }
             }
             _ => {
+                let blocks = super::openai_content(item.get_mut("content").map(Value::take));
                 let role_str = item.get("role").and_then(Value::as_str).unwrap_or("user");
-                let blocks = super::openai_content(item.get("content"));
                 match role_str {
                     "system" | "developer" => {
                         super::push_instruction(system, messages, role_str, blocks, replied);
@@ -1217,7 +1221,11 @@ mod tests {
                 }
             ]
         });
-        let (canonical, _) =
+        let allocation = req_val["input"][0]["output"][1]["image_url"]
+            .as_str()
+            .unwrap()
+            .as_ptr();
+        let (canonical, ctx) =
             parse_request_value(req_val, "key:1".to_string(), None, &store).unwrap();
         assert_eq!(canonical.messages.len(), 1);
         let ContentBlock::ToolResult {
@@ -1233,7 +1241,32 @@ mod tests {
             ContentBlock::Text {text: before},
             ContentBlock::Image {media_type,data},
             ContentBlock::Text {text: after},
-        ] if before == "screenshot taken" && media_type == "image/png" && data == "iVBORw0KGgo=" && after == "after"));
+        ] if before == "screenshot taken" && media_type == "image/png" && data.as_str() == "iVBORw0KGgo=" && after == "after"));
+        let ContentBlock::Image { data, .. } = &content[1] else {
+            unreachable!()
+        };
+        assert_eq!(data.as_ptr(), allocation);
+        let ContentBlock::ToolResult {
+            content: stored, ..
+        } = &ctx.delta_messages[0].content[0]
+        else {
+            panic!()
+        };
+        let ContentBlock::Image { data: shared, .. } = &stored[1] else {
+            panic!()
+        };
+        assert!(Arc::ptr_eq(data, shared));
+
+        let store = Arc::new(store);
+        let (_, response) = ResponsesFrameEmitter::new(ctx, store.clone()).finish();
+        let (replayed, _) = parse_request_value(
+            json!({"model":"claude-opus-5-6", "input":"next", "previous_response_id":response["id"]}),
+            "key:1".into(), None, &store
+        ).unwrap();
+        assert_eq!(
+            serde_json::to_value(&canonical.messages[0]).unwrap(),
+            serde_json::to_value(&replayed.messages[0]).unwrap()
+        );
     }
 
     fn disk(path: &std::path::Path) -> Arc<DiskResponseStore> {

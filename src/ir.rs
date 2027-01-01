@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,7 +25,8 @@ pub enum ContentBlock {
     },
     Image {
         media_type: String,
-        data: String,
+        // Share the original allocation between the live turn and the disk-store delta.
+        data: Arc<String>,
     },
     ToolUse {
         id: String,

@@ -56,7 +56,7 @@ fn push_instruction(
     }
 }
 
-fn openai_tool_output(value: Option<&Value>) -> Vec<ContentBlock> {
+fn openai_tool_output(value: Option<Value>) -> Vec<ContentBlock> {
     match value {
         Some(other) if !other.is_array() && !other.is_string() && !other.is_null() => {
             vec![ContentBlock::Text {
@@ -67,20 +67,33 @@ fn openai_tool_output(value: Option<&Value>) -> Vec<ContentBlock> {
     }
 }
 
-fn openai_content(value: Option<&Value>) -> Vec<ContentBlock> {
+fn openai_content(value: Option<Value>) -> Vec<ContentBlock> {
     match value {
-        Some(Value::String(text)) => vec![ContentBlock::Text { text: text.clone() }],
+        Some(Value::String(text)) => vec![ContentBlock::Text { text }],
         Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|part| match part.get("type").and_then(Value::as_str) {
-                Some("input_text" | "output_text" | "text") | None => Some(ContentBlock::Text {
-                    text: part.get("text")?.as_str()?.into(),
-                }),
+            .into_iter()
+            .filter_map(|mut part| match part.get("type").and_then(Value::as_str) {
+                Some("input_text" | "output_text" | "text") | None => {
+                    let Value::String(text) = part.get_mut("text")?.take() else {
+                        return None;
+                    };
+                    Some(ContentBlock::Text { text })
+                }
                 Some("input_image" | "image_url") => {
-                    let image = part.get("image_url")?;
-                    let url = image.get("url").unwrap_or(image).as_str()?;
+                    let image = part.get_mut("image_url")?;
+                    let url = if image.is_object() {
+                        image.get_mut("url")?
+                    } else {
+                        image
+                    };
+                    let Value::String(url) = url.take() else {
+                        return None;
+                    };
                     let (media_type, data) = parse_data_uri(url)?;
-                    Some(ContentBlock::Image { media_type, data })
+                    Some(ContentBlock::Image {
+                        media_type,
+                        data: data.into(),
+                    })
                 }
                 _ => None,
             })
@@ -89,7 +102,7 @@ fn openai_content(value: Option<&Value>) -> Vec<ContentBlock> {
     }
 }
 
-fn parse_data_uri(uri: &str) -> Option<(String, String)> {
+fn parse_data_uri(mut uri: String) -> Option<(String, String)> {
     let rest = uri.strip_prefix("data:")?;
     let (meta, data) = rest.split_once(',')?;
     if !meta.ends_with(";base64") {
@@ -99,7 +112,10 @@ fn parse_data_uri(uri: &str) -> Option<(String, String)> {
     if media_type.is_empty() || data.is_empty() {
         return None;
     }
-    Some((media_type.to_string(), data.to_string()))
+    let media_type = media_type.to_owned();
+    // Keep the large base64 allocation when removing the short data URL header.
+    uri.drain(..uri.len() - data.len());
+    Some((media_type, uri))
 }
 
 // Stop polling the backend even if it is silent when the HTTP body is dropped.
@@ -375,7 +391,7 @@ mod tests {
         };
         assert!(matches!(&content[..], [
             ContentBlock::Text {text: first}, ContentBlock::Image {data, ..}, ContentBlock::Text {text: last}
-        ] if first == "first" && data == "YWJj" && last == "last" ));
+        ] if first == "first" && data.as_str() == "YWJj" && last == "last" ));
     }
 
     #[test]

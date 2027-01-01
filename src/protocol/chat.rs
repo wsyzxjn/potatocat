@@ -14,12 +14,12 @@ use crate::ir::{
 use crate::store::unix_now;
 
 pub fn parse_request_value(
-    root: Value,
+    mut root: Value,
     caller_scope: String,
     session_hint: Option<String>,
 ) -> Result<CanonicalRequest, GatewayError> {
     let obj = root
-        .as_object()
+        .as_object_mut()
         .ok_or_else(|| GatewayError::BadRequest("expected JSON object".to_string()))?;
 
     let model = obj
@@ -39,8 +39,8 @@ pub fn parse_request_value(
         .map(ToOwned::to_owned);
 
     let raw_msgs = obj
-        .get("messages")
-        .and_then(Value::as_array)
+        .get_mut("messages")
+        .and_then(Value::as_array_mut)
         .ok_or_else(|| GatewayError::BadRequest("missing messages array".to_string()))?;
 
     let mut system = Vec::new();
@@ -48,11 +48,12 @@ pub fn parse_request_value(
 
     let mut replied = false;
     for item in raw_msgs {
+        let content = item.get_mut("content").map(Value::take);
         let role_str = item.get("role").and_then(Value::as_str).unwrap_or("user");
         replied |= matches!(role_str, "assistant" | "tool");
         match role_str {
             "system" | "developer" => {
-                let blocks = super::openai_content(item.get("content"));
+                let blocks = super::openai_content(content);
                 super::push_instruction(&mut system, &mut messages, role_str, blocks, replied);
             }
             "tool" => {
@@ -61,7 +62,7 @@ pub fn parse_request_value(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let content = super::openai_tool_output(item.get("content"));
+                let content = super::openai_tool_output(content);
                 messages.push(Message {
                     role: Role::Tool,
                     content: vec![ContentBlock::ToolResult {
@@ -72,7 +73,7 @@ pub fn parse_request_value(
                 });
             }
             "assistant" => {
-                let mut blocks = super::openai_content(item.get("content"));
+                let mut blocks = super::openai_content(content);
                 if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
                     for call in calls {
                         let id = call
@@ -103,7 +104,7 @@ pub fn parse_request_value(
             _ => {
                 messages.push(Message {
                     role: Role::User,
-                    content: super::openai_content(item.get("content")),
+                    content: super::openai_content(content),
                 });
             }
         }
